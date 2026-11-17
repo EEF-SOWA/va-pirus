@@ -1,0 +1,879 @@
+use nih_plug::prelude::*;
+use nih_plug_egui::{create_egui_editor, egui, widgets::generic_ui, EguiState};
+use std::f32::consts::PI;
+use std::sync::Arc;
+
+mod dsp;
+use dsp::*;
+
+const NUM_VOICES: usize = 16;
+/// Events split blocks further; params are read once per block of at most this many samples.
+const MAX_BLOCK_SIZE: usize = 64;
+/// Voices run at 2x and are summed there, then decimated once per output channel.
+const OS: usize = 2;
+
+#[derive(Enum, PartialEq, Clone, Copy)]
+pub enum Osc1Wave {
+    Supersaw,
+    Saw,
+    Pulse,
+}
+
+#[derive(Enum, PartialEq, Clone, Copy)]
+pub enum Osc2Wave {
+    Saw,
+    Pulse,
+}
+
+#[derive(Enum, PartialEq, Clone, Copy)]
+pub enum Slope {
+    #[name = "24 dB"]
+    Db24,
+    #[name = "12 dB"]
+    Db12,
+}
+
+#[derive(Enum, PartialEq, Clone, Copy)]
+pub enum LfoShape {
+    Sine,
+    Triangle,
+    Saw,
+    Square,
+}
+
+#[derive(Enum, PartialEq, Clone, Copy)]
+pub enum LfoSync {
+    Off,
+    #[name = "1/1"]
+    Bar,
+    #[name = "1/2"]
+    Half,
+    #[name = "1/4"]
+    Quarter,
+    #[name = "1/8"]
+    Eighth,
+    #[name = "1/16"]
+    Sixteenth,
+}
+
+#[derive(Enum, PartialEq, Clone, Copy)]
+pub enum VoiceMode {
+    Poly,
+    #[name = "Mono Legato"]
+    Mono,
+}
+
+/// IDs are stable: renaming one breaks saved projects.
+#[derive(Params)]
+pub struct VaPirusParams {
+    #[persist = "editor-state"]
+    editor_state: Arc<EguiState>,
+
+    #[id = "o1_wave"]
+    osc1_wave: EnumParam<Osc1Wave>,
+    #[id = "o1_lvl"]
+    osc1_level: FloatParam,
+    #[id = "ss_det"]
+    ss_detune: FloatParam,
+    #[id = "ss_mix"]
+    ss_mix: FloatParam,
+    #[id = "ss_spr"]
+    ss_spread: FloatParam,
+    #[id = "o2_wave"]
+    osc2_wave: EnumParam<Osc2Wave>,
+    #[id = "o2_semi"]
+    osc2_semi: IntParam,
+    #[id = "o2_fine"]
+    osc2_fine: FloatParam,
+    #[id = "o2_lvl"]
+    osc2_level: FloatParam,
+    #[id = "pw"]
+    pulse_width: FloatParam,
+    #[id = "sub_lvl"]
+    sub_level: FloatParam,
+    #[id = "noise"]
+    noise_level: FloatParam,
+
+    #[id = "hpf"]
+    hpf: FloatParam,
+    #[id = "cutoff"]
+    cutoff: FloatParam,
+    #[id = "res"]
+    resonance: FloatParam,
+    #[id = "slope"]
+    slope: EnumParam<Slope>,
+    #[id = "drive"]
+    drive: FloatParam,
+    #[id = "key"]
+    key_track: FloatParam,
+    #[id = "f_env"]
+    filter_env_amount: FloatParam,
+    #[id = "vel_cut"]
+    vel_cutoff: FloatParam,
+
+    #[id = "f_atk"]
+    flt_attack: FloatParam,
+    #[id = "f_dec"]
+    flt_decay: FloatParam,
+    #[id = "f_sus"]
+    flt_sustain: FloatParam,
+    #[id = "f_rel"]
+    flt_release: FloatParam,
+
+    #[id = "a_atk"]
+    amp_attack: FloatParam,
+    #[id = "a_dec"]
+    amp_decay: FloatParam,
+    #[id = "a_sus"]
+    amp_sustain: FloatParam,
+    #[id = "a_rel"]
+    amp_release: FloatParam,
+    #[id = "vel_amp"]
+    vel_amp: FloatParam,
+
+    #[id = "lfo_shp"]
+    lfo_shape: EnumParam<LfoShape>,
+    #[id = "lfo_sync"]
+    lfo_sync: EnumParam<LfoSync>,
+    #[id = "lfo_rate"]
+    lfo_rate: FloatParam,
+    #[id = "lfo_pit"]
+    lfo_pitch: FloatParam,
+    #[id = "lfo_cut"]
+    lfo_cutoff: FloatParam,
+    #[id = "lfo_pwm"]
+    lfo_pwm: FloatParam,
+
+    #[id = "mode"]
+    voice_mode: EnumParam<VoiceMode>,
+    #[id = "glide"]
+    glide: FloatParam,
+    #[id = "drift"]
+    drift: FloatParam,
+    #[id = "gain"]
+    gain: FloatParam,
+}
+
+fn unit_param(name: &str, default: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
+        .with_unit("%")
+        .with_value_to_string(formatters::v2s_f32_percentage(0))
+        .with_string_to_value(formatters::s2v_f32_percentage())
+}
+
+fn ms_param(name: &str, default: f32, max: f32) -> FloatParam {
+    FloatParam::new(
+        name,
+        default,
+        FloatRange::Skewed {
+            min: 0.0,
+            max,
+            factor: FloatRange::skew_factor(-2.0),
+        },
+    )
+    .with_unit(" ms")
+    .with_step_size(0.1)
+}
+
+fn linear_param(name: &str, default: f32, min: f32, max: f32, unit: &'static str) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Linear { min, max })
+        .with_unit(unit)
+        .with_step_size(0.01)
+}
+
+fn hz_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    FloatParam::new(
+        name,
+        default,
+        FloatRange::Skewed {
+            min,
+            max,
+            factor: FloatRange::skew_factor(-2.0),
+        },
+    )
+    .with_value_to_string(formatters::v2s_f32_hz_then_khz(1))
+    .with_string_to_value(formatters::s2v_f32_hz_then_khz())
+}
+
+impl Default for VaPirusParams {
+    fn default() -> Self {
+        Self {
+            editor_state: EguiState::from_size(420, 640),
+
+            osc1_wave: EnumParam::new("Osc1 Wave", Osc1Wave::Supersaw),
+            osc1_level: unit_param("Osc1 Level", 0.8),
+            ss_detune: unit_param("Supersaw Detune", 0.45),
+            ss_mix: unit_param("Supersaw Mix", 0.6),
+            ss_spread: unit_param("Supersaw Spread", 0.8),
+            osc2_wave: EnumParam::new("Osc2 Wave", Osc2Wave::Saw),
+            osc2_semi: IntParam::new("Osc2 Semi", 0, IntRange::Linear { min: -24, max: 24 })
+                .with_unit(" st"),
+            osc2_fine: linear_param("Osc2 Fine", 7.0, -100.0, 100.0, " ct"),
+            osc2_level: unit_param("Osc2 Level", 0.0),
+            pulse_width: unit_param("Pulse Width", 0.5),
+            sub_level: unit_param("Sub Level", 0.0),
+            noise_level: unit_param("Noise Level", 0.0),
+
+            hpf: hz_param("HPF", 20.0, 20.0, 2000.0),
+            cutoff: hz_param("Cutoff", 8000.0, 20.0, 20000.0)
+                .with_smoother(SmoothingStyle::Logarithmic(10.0)),
+            resonance: unit_param("Resonance", 0.15)
+                .with_smoother(SmoothingStyle::Linear(10.0)),
+            slope: EnumParam::new("Slope", Slope::Db24),
+            drive: linear_param("Drive", 0.0, 0.0, 24.0, " dB"),
+            key_track: unit_param("Key Track", 0.5),
+            filter_env_amount: linear_param("Filter Env", 0.0, -6.0, 6.0, " oct"),
+            vel_cutoff: linear_param("Vel > Cutoff", 0.0, 0.0, 4.0, " oct"),
+
+            flt_attack: ms_param("Flt Attack", 1.0, 5000.0),
+            flt_decay: ms_param("Flt Decay", 400.0, 10000.0),
+            flt_sustain: unit_param("Flt Sustain", 0.0),
+            flt_release: ms_param("Flt Release", 300.0, 10000.0),
+
+            amp_attack: ms_param("Amp Attack", 3.0, 5000.0),
+            amp_decay: ms_param("Amp Decay", 300.0, 10000.0),
+            amp_sustain: unit_param("Amp Sustain", 1.0),
+            amp_release: ms_param("Amp Release", 300.0, 10000.0),
+            vel_amp: unit_param("Vel > Amp", 0.5),
+
+            lfo_shape: EnumParam::new("LFO Shape", LfoShape::Sine),
+            lfo_sync: EnumParam::new("LFO Sync", LfoSync::Off),
+            lfo_rate: hz_param("LFO Rate", 5.0, 0.05, 20.0),
+            lfo_pitch: linear_param("LFO > Pitch", 0.0, 0.0, 12.0, " st"),
+            lfo_cutoff: linear_param("LFO > Cutoff", 0.0, 0.0, 4.0, " oct"),
+            lfo_pwm: linear_param("LFO > PWM", 0.0, 0.0, 0.45, ""),
+
+            voice_mode: EnumParam::new("Voice Mode", VoiceMode::Poly),
+            glide: ms_param("Glide", 0.0, 2000.0),
+            drift: unit_param("Drift", 0.3),
+            gain: FloatParam::new(
+                "Gain",
+                util::db_to_gain(-9.0),
+                FloatRange::Skewed {
+                    min: util::db_to_gain(-36.0),
+                    max: util::db_to_gain(6.0),
+                    factor: FloatRange::gain_skew_factor(-36.0, 6.0),
+                },
+            )
+            .with_smoother(SmoothingStyle::Logarithmic(20.0))
+            .with_unit(" dB")
+            .with_value_to_string(formatters::v2s_f32_gain_to_db(1))
+            .with_string_to_value(formatters::s2v_f32_gain_to_db()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Voice {
+    voice_id: i32,
+    channel: u8,
+    note: u8,
+    /// Increases per started voice; the lowest is the oldest, for stealing.
+    internal_voice_id: u64,
+    velocity: f32,
+
+    /// Current and target pitch in semitones; they differ while gliding.
+    pitch: f32,
+    target_pitch: f32,
+    /// Fixed per-note offsets that stand in for analog component tolerance.
+    drift_pitch: f32,
+    drift_cutoff: f32,
+
+    supersaw: Supersaw,
+    osc1: Osc,
+    osc2: Osc,
+    sub: Osc,
+    noise: Rng,
+    hpf: [OnePole; 2],
+    ladder: [Ladder; 2],
+    amp_env: Adsr,
+    flt_env: Adsr,
+}
+
+pub struct VaPirus {
+    params: Arc<VaPirusParams>,
+    sample_rate: f32,
+    rng: Rng,
+    voices: [Option<Voice>; NUM_VOICES],
+    next_internal_voice_id: u64,
+    /// Pitch of the last note played; poly and mono glide start from here.
+    last_pitch: f32,
+    /// Mono mode's held notes, newest last.
+    held: [u8; 16],
+    held_len: usize,
+    lfo_phase: f32,
+    decimators: [Decimator; 2],
+}
+
+impl Default for VaPirus {
+    fn default() -> Self {
+        Self {
+            params: Arc::new(VaPirusParams::default()),
+            sample_rate: 44_100.0,
+            rng: Rng(0x1234_5678),
+            voices: [None; NUM_VOICES],
+            next_internal_voice_id: 0,
+            last_pitch: 60.0,
+            held: [0; 16],
+            held_len: 0,
+            lfo_phase: 0.0,
+            decimators: Default::default(),
+        }
+    }
+}
+
+fn pitch_to_hz(p: f32) -> f32 {
+    440.0 * ((p - 69.0) / 12.0).exp2()
+}
+
+impl Plugin for VaPirus {
+    const NAME: &'static str = "VA Pirus";
+    const VENDOR: &'static str = "va-pirus";
+    const URL: &'static str = "";
+    const EMAIL: &'static str = "";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+        main_input_channels: None,
+        main_output_channels: NonZeroU32::new(2),
+        ..AudioIOLayout::const_default()
+    }];
+
+    const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
+
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        let params = self.params.clone();
+        // shortcut: generic slider list; the sectioned knob panel is milestone M4
+        create_egui_editor(
+            self.params.editor_state.clone(),
+            (),
+            |_, _| {},
+            move |egui_ctx, setter, _| {
+                egui::CentralPanel::default().show(egui_ctx, |ui| {
+                    generic_ui::create(ui, params.clone(), setter, generic_ui::GenericSlider);
+                });
+            },
+        )
+    }
+
+    fn initialize(
+        &mut self,
+        _audio_io_layout: &AudioIOLayout,
+        buffer_config: &BufferConfig,
+        _context: &mut impl InitContext<Self>,
+    ) -> bool {
+        self.sample_rate = buffer_config.sample_rate;
+        true
+    }
+
+    fn reset(&mut self) {
+        // Same seed every time, so offline renders come out identical
+        self.rng = Rng(0x1234_5678);
+        self.voices = [None; NUM_VOICES];
+        self.next_internal_voice_id = 0;
+        self.held_len = 0;
+        self.lfo_phase = 0.0;
+        self.decimators = Default::default();
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        _aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        let num_samples = buffer.samples();
+        let output = buffer.as_slice();
+        let tempo = context.transport().tempo.unwrap_or(120.0) as f32;
+
+        let mut next_event = context.next_event();
+        let mut block_start = 0;
+        let mut block_end = MAX_BLOCK_SIZE.min(num_samples);
+        while block_start < num_samples {
+            loop {
+                match next_event {
+                    Some(event) if event.timing() as usize <= block_start => {
+                        match event {
+                            NoteEvent::NoteOn {
+                                timing,
+                                voice_id,
+                                channel,
+                                note,
+                                velocity,
+                            } => {
+                                if let Some((voice_id, channel, note)) =
+                                    self.note_on(voice_id, channel, note, velocity)
+                                {
+                                    context.send_event(NoteEvent::VoiceTerminated {
+                                        timing,
+                                        voice_id: Some(voice_id),
+                                        channel,
+                                        note,
+                                    });
+                                }
+                            }
+                            NoteEvent::NoteOff {
+                                voice_id,
+                                channel,
+                                note,
+                                ..
+                            } => self.note_off(voice_id, channel, note),
+                            NoteEvent::Choke {
+                                timing,
+                                voice_id,
+                                channel,
+                                note,
+                            } => self.choke(context, timing, voice_id, channel, note),
+                            _ => (),
+                        }
+                        next_event = context.next_event();
+                    }
+                    Some(event) if (event.timing() as usize) < block_end => {
+                        block_end = event.timing() as usize;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+
+            self.render(output, block_start, block_end, tempo);
+
+            for voice in self.voices.iter_mut() {
+                if let Some(v) = voice {
+                    if v.amp_env.is_off() {
+                        context.send_event(NoteEvent::VoiceTerminated {
+                            timing: (block_end - 1) as u32,
+                            voice_id: Some(v.voice_id),
+                            channel: v.channel,
+                            note: v.note,
+                        });
+                        *voice = None;
+                    }
+                }
+            }
+
+            block_start = block_end;
+            block_end = (block_start + MAX_BLOCK_SIZE).min(num_samples);
+        }
+
+        ProcessStatus::Normal
+    }
+}
+
+impl VaPirus {
+    fn render(&mut self, output: &mut [&mut [f32]], start: usize, end: usize, tempo: f32) {
+        let p = &self.params;
+        let len = end - start;
+        let sr = self.sample_rate;
+        let fs = sr * OS as f32;
+        let inv_fs = 1.0 / fs;
+
+        let mut cutoff = [0.0; MAX_BLOCK_SIZE];
+        let mut res = [0.0; MAX_BLOCK_SIZE];
+        let mut gain = [0.0; MAX_BLOCK_SIZE];
+        p.cutoff.smoothed.next_block(&mut cutoff, len);
+        p.resonance.smoothed.next_block(&mut res, len);
+        p.gain.smoothed.next_block(&mut gain, len);
+
+        // Shared LFO; free-running, not locked to the bar
+        let lfo_hz = match p.lfo_sync.value() {
+            LfoSync::Off => p.lfo_rate.value(),
+            sync => {
+                let beats = match sync {
+                    LfoSync::Bar => 4.0,
+                    LfoSync::Half => 2.0,
+                    LfoSync::Quarter => 1.0,
+                    LfoSync::Eighth => 0.5,
+                    _ => 0.25,
+                };
+                tempo / 60.0 / beats
+            }
+        };
+        let shape = p.lfo_shape.value();
+        let mut lfo = [0.0; MAX_BLOCK_SIZE];
+        for l in lfo.iter_mut().take(len) {
+            let t = self.lfo_phase;
+            *l = match shape {
+                LfoShape::Sine => (2.0 * PI * t).sin(),
+                LfoShape::Triangle => 1.0 - 4.0 * (t - 0.5).abs(),
+                LfoShape::Saw => 1.0 - 2.0 * t,
+                LfoShape::Square => {
+                    if t < 0.5 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+            };
+            self.lfo_phase = (t + lfo_hz / sr).fract();
+        }
+
+        let osc1_wave = p.osc1_wave.value();
+        let osc1_level = p.osc1_level.value();
+        let ss_shape = SupersawShape::new(
+            p.ss_detune.value(),
+            p.ss_mix.value(),
+            p.ss_spread.value(),
+        );
+        let osc2_pulse = p.osc2_wave.value() == Osc2Wave::Pulse;
+        let osc2_ratio = ((p.osc2_semi.value() as f32 + p.osc2_fine.value() / 100.0) / 12.0).exp2();
+        let osc2_level = p.osc2_level.value();
+        let pw_base = p.pulse_width.value();
+        let sub_level = p.sub_level.value();
+        let noise_level = p.noise_level.value();
+
+        let hpf_gg = tpt_gg(p.hpf.value(), fs);
+        let two_pole = p.slope.value() == Slope::Db12;
+        let drive = util::db_to_gain(p.drive.value());
+        let key_track = p.key_track.value();
+        let env_amount = p.filter_env_amount.value();
+        let vel_cutoff = p.vel_cutoff.value();
+        let flt_c = AdsrCoefs::new(
+            p.flt_attack.value() / 1000.0,
+            p.flt_decay.value() / 1000.0,
+            p.flt_sustain.value(),
+            p.flt_release.value() / 1000.0,
+            sr,
+        );
+        let amp_c = AdsrCoefs::new(
+            p.amp_attack.value() / 1000.0,
+            p.amp_decay.value() / 1000.0,
+            p.amp_sustain.value(),
+            p.amp_release.value() / 1000.0,
+            sr,
+        );
+        let vel_amp = p.vel_amp.value();
+        let lfo_pitch = p.lfo_pitch.value();
+        let lfo_cutoff = p.lfo_cutoff.value();
+        let lfo_pwm = p.lfo_pwm.value();
+        let glide_c = exp_coef(p.glide.value() / 1000.0, sr, 4.605_17);
+        let fc_max = 0.45 * fs;
+
+        let mut bus = [[0.0f32; MAX_BLOCK_SIZE * OS]; 2];
+        for v in self.voices.iter_mut().flatten() {
+            let vel_gain = 1.0 - vel_amp + vel_amp * v.velocity;
+            let vel_oct = vel_cutoff * (v.velocity - 1.0);
+            for i in 0..len {
+                // Modulation runs at the base rate and holds across the oversampled pair
+                let fenv = v.flt_env.tick(&flt_c);
+                let amp = v.amp_env.tick(&amp_c) * vel_gain;
+                v.pitch += (v.target_pitch - v.pitch) * glide_c;
+
+                let hz = pitch_to_hz(v.pitch + v.drift_pitch + lfo[i] * lfo_pitch);
+                let dt1 = (hz * inv_fs).min(0.45);
+                let dt2 = (hz * osc2_ratio * inv_fs).min(0.45);
+                let pw = (pw_base + lfo[i] * lfo_pwm).clamp(0.05, 0.95);
+
+                let oct = env_amount * fenv
+                    + key_track * (v.pitch - 60.0) / 12.0
+                    + lfo[i] * lfo_cutoff
+                    + v.drift_cutoff
+                    + vel_oct;
+                let fc = (cutoff[i] * oct.exp2()).clamp(20.0, fc_max);
+                let g = (PI * fc * inv_fs).tan();
+                let k = res[i] * 4.2;
+
+                for j in 0..OS {
+                    let [mut l, mut r] = match osc1_wave {
+                        Osc1Wave::Supersaw => v.supersaw.tick(dt1, &ss_shape),
+                        Osc1Wave::Saw => [v.osc1.saw(dt1); 2],
+                        Osc1Wave::Pulse => [v.osc1.pulse(dt1, pw); 2],
+                    };
+                    let o2 = if osc2_pulse {
+                        v.osc2.pulse(dt2, pw)
+                    } else {
+                        v.osc2.saw(dt2)
+                    };
+                    let center = o2 * osc2_level
+                        + v.sub.pulse(dt1 * 0.5, 0.5) * sub_level
+                        + v.noise.bipolar() * noise_level;
+                    l = l * osc1_level + center;
+                    r = r * osc1_level + center;
+
+                    let mut out = [0.0; 2];
+                    for (c, x) in [l, r].into_iter().enumerate() {
+                        let x = v.hpf[c].hp(x, hpf_gg) * drive;
+                        let (lp2, lp4) = v.ladder[c].tick(x, g, k);
+                        out[c] = if two_pole { lp2 } else { lp4 };
+                    }
+                    bus[0][i * OS + j] += out[0] * amp;
+                    bus[1][i * OS + j] += out[1] * amp;
+                }
+            }
+        }
+
+        for c in 0..2 {
+            for i in 0..len {
+                let y = self.decimators[c].down(bus[c][i * OS], bus[c][i * OS + 1]);
+                output[c][start + i] = y * gain[i];
+            }
+        }
+    }
+
+    fn new_voice(&mut self, voice_id: Option<i32>, channel: u8, note: u8, velocity: f32) -> Voice {
+        let drift = self.params.drift.value();
+        let glide = self.params.glide.value() > 0.0;
+        let rng = &mut self.rng;
+        let mut supersaw = Supersaw::default();
+        // Random phases, or the 7 saws start aligned and sweep through a flanged "zip"
+        for s in supersaw.saws.iter_mut() {
+            s.phase = rng.next();
+        }
+        let mut amp_env = Adsr::default();
+        let mut flt_env = Adsr::default();
+        amp_env.gate_on();
+        flt_env.gate_on();
+        let voice = Voice {
+            voice_id: voice_id.unwrap_or(note as i32 | ((channel as i32) << 16)),
+            channel,
+            note,
+            internal_voice_id: self.next_internal_voice_id,
+            velocity,
+            pitch: if glide { self.last_pitch } else { note as f32 },
+            target_pitch: note as f32,
+            // Up to +-10 cents and +-0.15 octave at full drift
+            drift_pitch: rng.bipolar() * drift * 0.1,
+            drift_cutoff: rng.bipolar() * drift * 0.15,
+            supersaw,
+            osc1: Osc { phase: rng.next() },
+            osc2: Osc { phase: rng.next() },
+            sub: Osc::default(),
+            noise: Rng(rng.0 | 1),
+            hpf: Default::default(),
+            ladder: Default::default(),
+            amp_env,
+            flt_env,
+        };
+        self.next_internal_voice_id = self.next_internal_voice_id.wrapping_add(1);
+        voice
+    }
+
+    /// Returns the (voice_id, channel, note) of a voice this replaced, for `VoiceTerminated`.
+    fn note_on(
+        &mut self,
+        voice_id: Option<i32>,
+        channel: u8,
+        note: u8,
+        velocity: f32,
+    ) -> Option<(i32, u8, u8)> {
+        let mono = self.params.voice_mode.value() == VoiceMode::Mono;
+        let glide = self.params.glide.value() > 0.0;
+
+        if mono {
+            self.held_remove(note);
+            if self.held_len == self.held.len() {
+                self.held.copy_within(1.., 0);
+                self.held_len -= 1;
+            }
+            self.held[self.held_len] = note;
+            self.held_len += 1;
+
+            if let Some(v) = self.voices[0].as_mut() {
+                // Overlapping notes slide without retriggering; a releasing voice restarts its
+                // envelopes from where they are
+                if v.amp_env.is_releasing() {
+                    v.velocity = velocity;
+                    v.amp_env.gate_on();
+                    v.flt_env.gate_on();
+                }
+                // CLAP hosts release by voice ID, so it must follow the sounding note
+                v.voice_id = voice_id.unwrap_or(note as i32 | ((channel as i32) << 16));
+                v.note = note;
+                v.channel = channel;
+                v.target_pitch = note as f32;
+                if !glide {
+                    v.pitch = note as f32;
+                }
+                self.last_pitch = note as f32;
+                return None;
+            }
+        }
+
+        let voice = self.new_voice(voice_id, channel, note, velocity);
+        self.last_pitch = note as f32;
+        let slot = if mono {
+            0
+        } else if let Some(free) = self.voices.iter().position(|v| v.is_none()) {
+            free
+        } else {
+            // Steal the oldest releasing voice first, then the oldest held one
+            (0..NUM_VOICES)
+                .min_by_key(|&i| {
+                    let v = self.voices[i].as_ref().unwrap();
+                    (!v.amp_env.is_releasing(), v.internal_voice_id)
+                })
+                .unwrap()
+        };
+        self.voices[slot]
+            .replace(voice)
+            .map(|old| (old.voice_id, old.channel, old.note))
+    }
+
+    fn note_off(&mut self, voice_id: Option<i32>, channel: u8, note: u8) {
+        if self.params.voice_mode.value() == VoiceMode::Mono {
+            self.held_remove(note);
+            if self.held_len > 0 {
+                let top = self.held[self.held_len - 1];
+                let glide = self.params.glide.value() > 0.0;
+                if let Some(v) = self.voices[0].as_mut() {
+                    // Releasing the sounding note falls back to the newest still-held one
+                    if v.note == note && !v.amp_env.is_releasing() {
+                        v.note = top;
+                        v.target_pitch = top as f32;
+                        if !glide {
+                            v.pitch = top as f32;
+                        }
+                        self.last_pitch = top as f32;
+                        return;
+                    }
+                }
+            }
+        }
+
+        for v in self.voices.iter_mut().flatten() {
+            if voice_id == Some(v.voice_id) || (channel == v.channel && note == v.note) {
+                v.amp_env.gate_off();
+                v.flt_env.gate_off();
+                if voice_id.is_some() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn choke(
+        &mut self,
+        context: &mut impl ProcessContext<Self>,
+        timing: u32,
+        voice_id: Option<i32>,
+        channel: u8,
+        note: u8,
+    ) {
+        for voice in self.voices.iter_mut() {
+            if let Some(v) = voice {
+                if voice_id == Some(v.voice_id) || (channel == v.channel && note == v.note) {
+                    context.send_event(NoteEvent::VoiceTerminated {
+                        timing,
+                        voice_id: Some(v.voice_id),
+                        channel: v.channel,
+                        note: v.note,
+                    });
+                    *voice = None;
+                }
+            }
+        }
+    }
+
+    fn held_remove(&mut self, note: u8) {
+        if let Some(i) = self.held[..self.held_len].iter().position(|&n| n == note) {
+            self.held.copy_within(i + 1..self.held_len, i);
+            self.held_len -= 1;
+        }
+    }
+}
+
+impl ClapPlugin for VaPirus {
+    const CLAP_ID: &'static str = "dev.va-pirus.synth";
+    const CLAP_DESCRIPTION: Option<&'static str> = Some("Virtual analog synth for trance leads");
+    const CLAP_MANUAL_URL: Option<&'static str> = None;
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::Instrument,
+        ClapFeature::Synthesizer,
+        ClapFeature::Stereo,
+    ];
+}
+
+impl Vst3Plugin for VaPirus {
+    const VST3_CLASS_ID: [u8; 16] = *b"VaPirusSynth0001";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[
+        Vst3SubCategory::Instrument,
+        Vst3SubCategory::Synth,
+        Vst3SubCategory::Stereo,
+    ];
+}
+
+nih_export_clap!(VaPirus);
+nih_export_vst3!(VaPirus);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Worst case: 16 supersaw voices at full resonance. `cargo test --release -- --nocapture`
+    /// prints the share of one core.
+    #[test]
+    fn sixteen_supersaw_voices_render_finite() {
+        let mut s = VaPirus {
+            sample_rate: 48_000.0,
+            ..Default::default()
+        };
+        // The host normally initializes smoothers; without this they sit at 0
+        s.params.cutoff.smoothed.reset(3000.0);
+        s.params.resonance.smoothed.reset(1.0);
+        s.params.gain.smoothed.reset(0.5);
+        for i in 0..NUM_VOICES {
+            let v = s.new_voice(None, 0, 40 + 2 * i as u8, 1.0);
+            s.voices[i] = Some(v);
+        }
+        let n = 48_000;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        let t = std::time::Instant::now();
+        for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+            let mut out = [&mut l[..], &mut r[..]];
+            s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0);
+        }
+        println!("1 s of audio took {:.1}% of one core", t.elapsed().as_secs_f32() * 100.0);
+        assert!(l.iter().chain(&r).all(|x| x.is_finite() && x.abs() < 20.0));
+        let rms = (l.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt();
+        assert!(rms > 0.01, "silent: {rms}");
+        // Spread is on by default, so the channels must differ
+        assert!(l.iter().zip(&r).any(|(a, b)| (a - b).abs() > 1e-3));
+    }
+
+    #[test]
+    fn mono_legato_follows_held_notes_by_voice_id() {
+        // Params can't be set outside nih-plug without a host, so build them in Mono
+        let mut s = VaPirus {
+            params: Arc::new(VaPirusParams {
+                voice_mode: EnumParam::new("Voice Mode", VoiceMode::Mono),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(s.note_on(Some(1), 0, 60, 1.0).is_none());
+        assert!(s.note_on(Some(2), 0, 64, 1.0).is_none());
+        s.note_off(Some(1), 0, 60);
+        let v = s.voices[0].unwrap();
+        assert!(!v.amp_env.is_releasing() && v.target_pitch == 64.0);
+        assert!(s.voices[1..].iter().all(|v| v.is_none()));
+
+        // Releasing the sounding note falls back to the one still held
+        s.note_on(Some(3), 0, 67, 1.0);
+        s.note_off(Some(3), 0, 67);
+        let v = s.voices[0].unwrap();
+        assert!(!v.amp_env.is_releasing() && v.target_pitch == 64.0);
+
+        s.note_off(Some(2), 0, 64);
+        assert!(s.voices[0].unwrap().amp_env.is_releasing());
+    }
+
+    #[test]
+    fn poly_steals_releasing_voice_before_held_ones() {
+        let mut s = VaPirus::default();
+        for i in 0..NUM_VOICES {
+            assert!(s.note_on(Some(i as i32), 0, 40 + i as u8, 1.0).is_none());
+        }
+        s.note_off(Some(5), 0, 45);
+        assert_eq!(s.note_on(Some(99), 0, 90, 1.0), Some((5, 0, 45)));
+        // Next steal takes the oldest held voice
+        assert_eq!(s.note_on(Some(100), 0, 91, 1.0), Some((0, 0, 40)));
+    }
+}
