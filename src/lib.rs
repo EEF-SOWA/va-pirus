@@ -314,6 +314,8 @@ struct Voice {
     /// Fixed per-note offsets that stand in for analog component tolerance.
     drift_pitch: f32,
     drift_cutoff: f32,
+    /// Osc2's own offset relative to osc1: separate tolerances are what make two oscillators beat.
+    osc2_drift_ratio: f32,
 
     supersaw: Supersaw,
     supersaw2: Supersaw,
@@ -668,7 +670,7 @@ impl VaPirus {
                 if i % CONTROL_RATE == 0 {
                     let hz = pitch_to_hz(v.pitch + v.drift_pitch + bend + lfo[i] * vibrato);
                     dt1 = (hz * inv_fs).min(0.45);
-                    dt2 = (hz * osc2_ratio * inv_fs).min(0.45);
+                    dt2 = (hz * osc2_ratio * v.osc2_drift_ratio * inv_fs).min(0.45);
                     let oct = env_amount * fenv
                         + key_track * (v.pitch - 60.0) / 12.0
                         + lfo[i] * lfo_cutoff
@@ -781,6 +783,7 @@ impl VaPirus {
             // Up to +-10 cents and +-0.15 octave at full drift
             drift_pitch: rng.bipolar() * drift * 0.1,
             drift_cutoff: rng.bipolar() * drift * 0.15,
+            osc2_drift_ratio: (rng.bipolar() * drift * 0.1 / 12.0).exp2(),
             supersaw,
             supersaw2,
             osc1: Osc { phase: rng.next() },
