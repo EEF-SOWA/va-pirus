@@ -492,6 +492,11 @@ impl Chorus {
         // Soft-clip BBD input (no compander in the Juno chorus; warms hot chords)
         self.buf[self.pos] = flush(sat(0.5 * (x[0] + x[1])));
         self.wet += (c.wet_target - self.wet) * c.wet_c;
+        // Off and decayed: snap the state to zero so it cannot sit in the subnormal range
+        if c.wet_target == 0.0 && self.wet < 1e-5 {
+            self.wet = 0.0;
+            self.lp = [[0.0; 2]; 2];
+        }
         let out = if self.wet < 1e-5 {
             x
         } else {
@@ -538,6 +543,19 @@ mod tests {
             let _ = ch.process([d, d], &ch_c);
         }
         assert!(dec.state.iter().flatten().all(|&v| v == 0.0));
+        assert!(ch.lp.iter().flatten().all(|&v| v == 0.0));
+
+        // Turning it off must clear the wet level and the tap filters instead of parking them
+        let mut ch = Chorus::default();
+        let on = ChorusCoefs::new(Some((9.75, 3.3, 3.7)), 48_000.0);
+        let off = ChorusCoefs::new(None, 48_000.0);
+        for _ in 0..2_000 {
+            let _ = ch.process([0.5, 0.5], &on);
+        }
+        for _ in 0..8_000 {
+            let _ = ch.process([0.0, 0.0], &off);
+        }
+        assert_eq!(ch.wet, 0.0);
         assert!(ch.lp.iter().flatten().all(|&v| v == 0.0));
     }
 

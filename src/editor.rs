@@ -532,6 +532,8 @@ fn draw_knob<P: Param>(
     );
     let val_str = param.to_string();
     let shown_val = spec.value_override.unwrap_or(&val_str);
+    // Narrow cells: drop the unit's space so a long value like "-100.00 ct" stays inside
+    let shown_short = compact_val(shown_val);
     response.widget_info(|| {
         WidgetInfo::labeled(Role::Slider, spec.enabled, format!("{} {}", spec.label, shown_val))
     });
@@ -628,7 +630,7 @@ fn draw_knob<P: Param>(
         painter.text(
             pos2(tx, rect.center().y + 7.5),
             Align2::LEFT_CENTER,
-            shown_val,
+            shown_short,
             FontId::monospace(11.0),
             val_color,
         );
@@ -643,7 +645,7 @@ fn draw_knob<P: Param>(
         painter.text(
             pos2(rect.center().x, dial_center.y + spec.radius + val_off),
             Align2::CENTER_CENTER,
-            shown_val,
+            shown_short,
             FontId::monospace(val_sz),
             val_color,
         );

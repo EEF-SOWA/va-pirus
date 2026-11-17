@@ -348,6 +348,8 @@ struct Voice {
     /// Dedicated RNG and LPF state for slow (< 0.5 Hz) in-note wander, independent of note-on RNG.
     drift_rng: Rng,
     drift_lpf: [f32; 2],
+    /// Samples since the last drift step, so a MIDI split cannot change the step rate.
+    drift_acc: usize,
     /// Ladder coefficient, moved in a line toward each control-rate value so cutoff never steps.
     gg: f32,
 
@@ -747,9 +749,10 @@ impl VaPirus {
         let mono = osc1_wave != Osc1Wave::Supersaw && (osc2_wave != Osc2Wave::Supersaw || !osc2_on);
         let bass_comp = p.bass_comp.value();
         let drift = p.drift.value();
-        // Low-passed noise below 0.5 Hz, stepped per block and scaled to ~0.4 ct RMS (< 1 ct)
-        let (drift_c, drift_scale) = if drift > 0.0 && len > 0 {
-            let c = exp_coef(1.0 / (2.0 * PI * 0.4), sr / len as f32, 1.0);
+        // Low-passed noise below 0.5 Hz on a fixed 64-sample grid, scaled to ~0.4 ct RMS (< 1 ct).
+        // Scaling per `len` would jump when a MIDI event splits a block into a 1-sample piece.
+        let (drift_c, drift_scale) = if drift > 0.0 {
+            let c = exp_coef(1.0 / (2.0 * PI * 0.4), sr / MAX_BLOCK_SIZE as f32, 1.0);
             (c, (6.0 / c).sqrt() * 0.004 * drift)
         } else {
             (0.0, 0.0)
@@ -766,8 +769,12 @@ impl VaPirus {
             let vel_gain = 1.0 - vel_amp + vel_amp * v.velocity;
             let vel_oct = vel_cutoff * (v.velocity - 1.0);
             let (wander1, wander2_ratio) = if drift_scale > 0.0 {
-                for s in &mut v.drift_lpf {
-                    *s += (v.drift_rng.bipolar() - *s) * drift_c;
+                v.drift_acc += len;
+                if v.drift_acc >= MAX_BLOCK_SIZE {
+                    v.drift_acc -= MAX_BLOCK_SIZE;
+                    for s in &mut v.drift_lpf {
+                        *s += (v.drift_rng.bipolar() - *s) * drift_c;
+                    }
                 }
                 (
                     v.drift_lpf[0] * drift_scale,
@@ -951,6 +958,7 @@ impl VaPirus {
             osc2_drift_ratio: (rng.bipolar() * drift * 0.1 / 12.0).exp2(),
             drift_rng: Rng((self.next_internal_voice_id as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A | 1),
             drift_lpf: [0.0; 2],
+            drift_acc: 0,
             gg: 0.0,
             supersaw,
             supersaw2,
@@ -1423,6 +1431,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn drift_step_ignores_midi_block_splits() {
+        let mut s = VaPirus {
+            params: Arc::new(VaPirusParams {
+                osc1_wave: EnumParam::new("Osc1 Wave", Osc1Wave::Saw),
+                drift: unit_param("Drift", 1.0),
+                ..Default::default()
+            }),
+            sample_rate: 48_000.0,
+            ..Default::default()
+        };
+        s.params.cutoff.smoothed.reset(3000.0);
+        s.params.gain.smoothed.reset(0.5);
+        s.voices[0] = Some(s.new_voice(None, 0, 60, 1.0));
+        let (mut l, mut r) = (vec![0.0; MAX_BLOCK_SIZE], vec![0.0; MAX_BLOCK_SIZE]);
+        for _ in 0..500 {
+            let mut out = [&mut l[..], &mut r[..]];
+            s.render(&mut out, 0, MAX_BLOCK_SIZE, 120.0, None);
+        }
+        let before = s.voices[0].unwrap().drift_lpf;
+        assert!(before[0] != 0.0 || before[1] != 0.0, "drift never moved");
+        // Ten event-sized pieces are still inside one 64-sample drift step.
+        for _ in 0..10 {
+            let mut out = [&mut l[..], &mut r[..]];
+            s.render(&mut out, 0, 1, 120.0, None);
+        }
+        assert_eq!(s.voices[0].unwrap().drift_lpf, before, "a short split stepped the drift LPF");
     }
 }
 
