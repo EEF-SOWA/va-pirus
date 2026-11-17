@@ -69,6 +69,8 @@ pub enum ChorusMode {
     Off,
     I,
     II,
+    #[name = "I+II"]
+    IAndII,
 }
 
 #[derive(Enum, PartialEq, Clone, Copy)]
@@ -207,6 +209,34 @@ fn linear_param(name: &str, default: f32, min: f32, max: f32, unit: &'static str
         .with_step_size(0.01)
 }
 
+fn parse_hz_str(s: &str) -> Option<f32> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let no_commas = if t.contains(',') && !t.contains("ct") {
+        t.replace(',', "")
+    } else {
+        t.to_owned()
+    };
+    let lower = no_commas.trim().to_ascii_lowercase();
+    let (num_str, mult) = if let Some(rest) = lower.strip_suffix("khz") {
+        (rest, 1000.0)
+    } else if let Some(rest) = lower.strip_suffix("hz") {
+        (rest, 1.0)
+    } else if let Some(rest) = lower.strip_suffix('k') {
+        (rest, 1000.0)
+    } else {
+        (lower.as_str(), 1.0)
+    };
+    if let Ok(v) = num_str.trim().parse::<f32>() {
+        if v.is_finite() {
+            return Some(v * mult);
+        }
+    }
+    formatters::s2v_f32_hz_then_khz()(t)
+}
+
 fn hz_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
     FloatParam::new(
         name,
@@ -218,7 +248,7 @@ fn hz_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
         },
     )
     .with_value_to_string(formatters::v2s_f32_hz_then_khz(1))
-    .with_string_to_value(formatters::s2v_f32_hz_then_khz())
+    .with_string_to_value(Arc::new(parse_hz_str))
 }
 
 impl Default for VaPirusParams {
@@ -316,6 +346,11 @@ struct Voice {
     drift_cutoff: f32,
     /// Osc2's own offset relative to osc1: separate tolerances are what make two oscillators beat.
     osc2_drift_ratio: f32,
+    /// Dedicated RNG and LPF state for slow (< 0.5 Hz) in-note wander, independent of note-on RNG.
+    drift_rng: Rng,
+    drift_lpf: [f32; 2],
+    /// Ladder coefficient, moved in a line toward each control-rate value so cutoff never steps.
+    gg: f32,
 
     supersaw: Supersaw,
     supersaw2: Supersaw,
@@ -352,6 +387,13 @@ pub struct VaPirus {
     bend: f32,
     mod_wheel: f32,
     peak: Arc<[AtomicU32; 2]>,
+    /// Filter input per lane (voice slot * 2 + channel) at the oversampled rate, then its output.
+    lane_x: [[f32; MAX_BLOCK_SIZE * OS]; VOICE_SLOTS * 2],
+    /// Per voice slot at the base rate: ladder coefficient and amp gain.
+    lane_gg: [[f32; MAX_BLOCK_SIZE]; VOICE_SLOTS],
+    lane_amp: [[f32; MAX_BLOCK_SIZE]; VOICE_SLOTS],
+    /// Last block's value of each ramped param (NaN after reset), see `render`.
+    ramp_prev: [f32; 6],
 }
 
 impl Default for VaPirus {
@@ -373,6 +415,10 @@ impl Default for VaPirus {
             bend: 0.0,
             mod_wheel: 0.0,
             peak: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
+            lane_x: [[0.0; MAX_BLOCK_SIZE * OS]; VOICE_SLOTS * 2],
+            lane_gg: [[0.0; MAX_BLOCK_SIZE]; VOICE_SLOTS],
+            lane_amp: [[0.0; MAX_BLOCK_SIZE]; VOICE_SLOTS],
+            ramp_prev: [f32::NAN; 6],
         }
     }
 }
@@ -438,6 +484,7 @@ impl Plugin for VaPirus {
         self.lfo_gate = 1.0;
         self.decimators = Default::default();
         self.chorus = Chorus::default();
+        self.ramp_prev = [f32::NAN; 6];
         self.peak[0].store(0, Ordering::Relaxed);
         self.peak[1].store(0, Ordering::Relaxed);
     }
@@ -609,7 +656,6 @@ impl VaPirus {
         }
 
         let osc1_wave = p.osc1_wave.value();
-        let osc1_level = p.osc1_level.value();
         let ss_shape = SupersawShape::new(
             p.ss_detune.value(),
             p.ss_mix.value(),
@@ -617,14 +663,30 @@ impl VaPirus {
         );
         let osc2_wave = p.osc2_wave.value();
         let osc2_ratio = ((p.osc2_semi.value() as f32 + p.osc2_fine.value() / 100.0) / 12.0).exp2();
-        let osc2_level = p.osc2_level.value();
-        let pw_base = p.pulse_width.value();
-        let sub_level = p.sub_level.value();
-        let noise_level = p.noise_level.value();
+        // Levels, drive and pulse width move in a line across the block instead of stepping at its
+        // start, so automating them doesn't zipper
+        let targets = [
+            p.osc1_level.value(),
+            p.osc2_level.value(),
+            p.sub_level.value(),
+            p.noise_level.value(),
+            util::db_to_gain(p.drive.value()),
+            p.pulse_width.value(),
+        ];
+        let mut ramps = [[0.0f32; MAX_BLOCK_SIZE]; 6];
+        for ((r, prev), to) in ramps.iter_mut().zip(self.ramp_prev.iter_mut()).zip(targets) {
+            let from = if prev.is_nan() { to } else { *prev };
+            for (i, x) in r[..len].iter_mut().enumerate() {
+                *x = from + (to - from) * (i + 1) as f32 / len as f32;
+            }
+            *prev = to;
+        }
+        let [osc1_level, osc2_level, sub_level, noise_level, drive, pw_base] = ramps;
+        let [osc2_on, sub_on, noise_on] =
+            [osc2_level, sub_level, noise_level].map(|r| r[..len].iter().any(|&x| x != 0.0));
 
         let hpf_gg = tpt_gg(p.hpf.value(), fs);
         let two_pole = p.slope.value() == Slope::Db12;
-        let drive = util::db_to_gain(p.drive.value());
         let key_track = p.key_track.value();
         let env_amount = p.filter_env_amount.value();
         let vel_cutoff = p.vel_cutoff.value();
@@ -650,15 +712,38 @@ impl VaPirus {
         let glide_c = exp_coef(p.glide.value() / 1000.0, sr, 4.605_17);
         let fc_max = 0.45 * fs;
         // Without a supersaw both channels carry the same signal, so one filter serves both
-        let mono = osc1_wave != Osc1Wave::Supersaw
-            && (osc2_wave != Osc2Wave::Supersaw || osc2_level == 0.0);
+        let mono = osc1_wave != Osc1Wave::Supersaw && (osc2_wave != Osc2Wave::Supersaw || !osc2_on);
         let bass_comp = p.bass_comp.value();
+        let drift = p.drift.value();
+        // Low-passed noise below 0.5 Hz, stepped per block and scaled to ~0.4 ct RMS (< 1 ct)
+        let (drift_c, drift_scale) = if drift > 0.0 && len > 0 {
+            let c = exp_coef(1.0 / (2.0 * PI * 0.4), sr / len as f32, 1.0);
+            (c, (6.0 / c).sqrt() * 0.004 * drift)
+        } else {
+            (0.0, 0.0)
+        };
 
         let mut bus = [[0.0f32; MAX_BLOCK_SIZE * OS]; 2];
-        for v in self.voices.iter_mut().flatten() {
+        // Oscillators fill one filter input per lane, voice by voice. The ladders then run all
+        // lanes side by side: one ladder waits on its own feedback and runs ~5x slower alone.
+        let mut lanes = [0usize; VOICE_SLOTS * 2];
+        let mut n_lanes = 0;
+        for (slot, voice) in self.voices.iter_mut().enumerate() {
+            let Some(v) = voice else { continue };
             let vel_gain = 1.0 - vel_amp + vel_amp * v.velocity;
             let vel_oct = vel_cutoff * (v.velocity - 1.0);
-            let (mut dt1, mut dt2, mut g) = (0.0, 0.0, 0.0);
+            let (wander1, wander2_ratio) = if drift_scale > 0.0 {
+                for s in &mut v.drift_lpf {
+                    *s += (v.drift_rng.bipolar() - *s) * drift_c;
+                }
+                (
+                    v.drift_lpf[0] * drift_scale,
+                    (v.drift_lpf[1] * drift_scale / 12.0).exp2(),
+                )
+            } else {
+                (0.0, 1.0)
+            };
+            let (mut dt1, mut dt2, mut dgg) = (0.0, 0.0, 0.0);
             for i in 0..len {
                 // Modulation runs at the base rate and holds across the oversampled pair
                 let fenv = v.flt_env.tick(&flt_c);
@@ -668,21 +753,29 @@ impl VaPirus {
                 // exp2 and tan were half of a plain saw voice's cost at every sample; held for
                 // CONTROL_RATE samples (12 kHz at 48 kHz) the steps stay far below audibility
                 if i % CONTROL_RATE == 0 {
-                    let hz = pitch_to_hz(v.pitch + v.drift_pitch + bend + lfo[i] * vibrato);
+                    let hz = pitch_to_hz(v.pitch + v.drift_pitch + wander1 + bend + lfo[i] * vibrato);
                     dt1 = (hz * inv_fs).min(0.45);
-                    dt2 = (hz * osc2_ratio * v.osc2_drift_ratio * inv_fs).min(0.45);
+                    dt2 = (hz * osc2_ratio * v.osc2_drift_ratio * wander2_ratio * inv_fs).min(0.45);
                     let oct = env_amount * fenv
                         + key_track * (v.pitch - 60.0) / 12.0
                         + lfo[i] * lfo_cutoff
                         + v.drift_cutoff
                         + vel_oct;
                     let fc = (cutoff[i] * oct.exp2()).clamp(20.0, fc_max);
-                    g = (PI * fc * inv_fs).tan();
+                    let target = tpt_gg(fc, fs);
+                    // A new voice starts on its first value instead of sweeping up from 0
+                    if v.gg == 0.0 {
+                        v.gg = target;
+                    }
+                    dgg = (target - v.gg) / CONTROL_RATE as f32;
                 }
-                let pw = (pw_base + lfo[i] * lfo_pwm).clamp(0.05, 0.95);
+                v.gg += dgg;
+                self.lane_gg[slot][i] = v.gg;
+                self.lane_amp[slot][i] = amp;
+                let pw = (pw_base[i] + lfo[i] * lfo_pwm).clamp(0.05, 0.95);
                 let k = res[i] * 4.2;
                 // The ladder's passband drops to 1 / (1 + k); input gain buys it back
-                let in_gain = drive * (1.0 + bass_comp * k);
+                let in_gain = drive[i] * (1.0 + bass_comp * k);
 
                 for j in 0..OS {
                     let [mut l, mut r] = match osc1_wave {
@@ -691,7 +784,7 @@ impl VaPirus {
                         Osc1Wave::Pulse => [v.osc1.pulse(dt1, pw); 2],
                     };
                     // Skipped at zero level: a second supersaw doubles the voice's CPU
-                    let [o2l, o2r] = if osc2_level == 0.0 {
+                    let [o2l, o2r] = if !osc2_on {
                         [0.0; 2]
                     } else {
                         match osc2_wave {
@@ -701,30 +794,63 @@ impl VaPirus {
                         }
                     };
                     let mut center = 0.0;
-                    if sub_level != 0.0 {
-                        center += v.sub.pulse(dt1 * 0.5, 0.5) * sub_level;
+                    if sub_on {
+                        center += v.sub.pulse(dt1 * 0.5, 0.5) * sub_level[i];
                     }
-                    if noise_level != 0.0 {
-                        center += v.noise.bipolar() * noise_level;
+                    if noise_on {
+                        center += v.noise.bipolar() * noise_level[i];
                     }
-                    l = l * osc1_level + o2l * osc2_level + center;
-                    r = r * osc1_level + o2r * osc2_level + center;
+                    l = l * osc1_level[i] + o2l * osc2_level[i] + center;
+                    r = r * osc1_level[i] + o2r * osc2_level[i] + center;
 
-                    let mut out = [0.0; 2];
-                    for (c, x) in [l, r].into_iter().enumerate() {
-                        if mono && c == 1 {
-                            out[1] = out[0];
-                            // Keeps the idle filter in step, so switching to a supersaw can't pop
-                            v.hpf[1] = v.hpf[0];
-                            v.ladder[1] = v.ladder[0];
-                            break;
-                        }
-                        let x = v.hpf[c].hp(x, hpf_gg) * in_gain;
-                        let (lp2, lp4) = v.ladder[c].tick(x, g, k);
-                        out[c] = if two_pole { lp2 } else { lp4 };
+                    let n = i * OS + j;
+                    self.lane_x[slot * 2][n] = v.hpf[0].hp(l, hpf_gg) * in_gain;
+                    if !mono {
+                        self.lane_x[slot * 2 + 1][n] = v.hpf[1].hp(r, hpf_gg) * in_gain;
                     }
-                    bus[0][i * OS + j] += out[0] * amp;
-                    bus[1][i * OS + j] += out[1] * amp;
+                }
+            }
+            if mono {
+                // Keeps the idle filter in step, so switching to a supersaw can't pop
+                v.hpf[1] = v.hpf[0];
+            }
+            lanes[n_lanes] = slot * 2;
+            n_lanes += 1;
+            if !mono {
+                lanes[n_lanes] = slot * 2 + 1;
+                n_lanes += 1;
+            }
+        }
+
+        let mut ladders = [Ladder::default(); VOICE_SLOTS * 2];
+        for (l, &lane) in lanes[..n_lanes].iter().enumerate() {
+            ladders[l] = self.voices[lane / 2].as_ref().unwrap().ladder[lane % 2];
+        }
+        for i in 0..len {
+            let k = res[i] * 4.2;
+            for n in i * OS..(i + 1) * OS {
+                for (l, &lane) in lanes[..n_lanes].iter().enumerate() {
+                    let (lp2, lp4) = ladders[l].tick(self.lane_x[lane][n], self.lane_gg[lane / 2][i], k);
+                    self.lane_x[lane][n] = if two_pole { lp2 } else { lp4 };
+                }
+            }
+        }
+        for (l, &lane) in lanes[..n_lanes].iter().enumerate() {
+            let v = self.voices[lane / 2].as_mut().unwrap();
+            v.ladder[lane % 2] = ladders[l];
+            if mono {
+                v.ladder[1] = ladders[l];
+            }
+        }
+        for &lane in &lanes[..n_lanes] {
+            let (x, amp) = (&self.lane_x[lane], &self.lane_amp[lane / 2]);
+            for n in 0..len * OS {
+                let y = x[n] * amp[n / OS];
+                if mono {
+                    bus[0][n] += y;
+                    bus[1][n] += y;
+                } else {
+                    bus[lane % 2][n] += y;
                 }
             }
         }
@@ -733,8 +859,10 @@ impl VaPirus {
             match self.params.chorus.value() {
                 ChorusMode::Off => None,
                 // Juno-60 measured rates; the manual says 0.5 and 0.83 Hz
-                ChorusMode::I => Some(0.513),
-                ChorusMode::II => Some(0.863),
+                ChorusMode::I => Some((0.513, 1.66, 5.35)),
+                ChorusMode::II => Some((0.863, 1.66, 5.35)),
+                // Juno-60 I+II measured: fast 9.75 Hz, narrow 3.3-3.7 ms ensemble sweep
+                ChorusMode::IAndII => Some((9.75, 3.3, 3.7)),
             },
             sr,
         );
@@ -765,8 +893,8 @@ impl VaPirus {
         let rng = &mut self.rng;
         let (mut supersaw, mut supersaw2) = (Supersaw::default(), Supersaw::default());
         // Random phases, or the 7 saws start aligned and sweep through a flanged "zip"
-        for s in supersaw.saws.iter_mut().chain(supersaw2.saws.iter_mut()) {
-            s.phase = rng.next();
+        for p in supersaw.phase.iter_mut().chain(supersaw2.phase.iter_mut()) {
+            *p = rng.next();
         }
         let mut amp_env = Adsr::default();
         let mut flt_env = Adsr::default();
@@ -784,10 +912,13 @@ impl VaPirus {
             drift_pitch: rng.bipolar() * drift * 0.1,
             drift_cutoff: rng.bipolar() * drift * 0.15,
             osc2_drift_ratio: (rng.bipolar() * drift * 0.1 / 12.0).exp2(),
+            drift_rng: Rng((self.next_internal_voice_id as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A | 1),
+            drift_lpf: [0.0; 2],
+            gg: 0.0,
             supersaw,
             supersaw2,
-            osc1: Osc { phase: rng.next() },
-            osc2: Osc { phase: rng.next() },
+            osc1: Osc::new(rng.next()),
+            osc2: Osc::new(rng.next()),
             sub: Osc::default(),
             noise: Rng(rng.0 | 1),
             hpf: Default::default(),
@@ -1155,6 +1286,41 @@ mod tests {
         expected.sort();
         actual.sort();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn hz_parser_accepts_plain_numbers_commas_and_shorthand() {
+        assert_eq!(parse_hz_str("1234"), Some(1234.0));
+        assert_eq!(parse_hz_str("1,234"), Some(1234.0));
+        assert_eq!(parse_hz_str("1234 Hz"), Some(1234.0));
+        assert_eq!(parse_hz_str("1.2k"), Some(1200.0));
+        assert_eq!(parse_hz_str("1.2 kHz"), Some(1200.0));
+        assert!((parse_hz_str("A4").unwrap() - 440.0).abs() < 1e-3);
+        assert_eq!(parse_hz_str("abc"), None);
+    }
+
+    #[test]
+    fn slow_drift_stays_bounded_and_skips_at_zero() {
+        let mut s = VaPirus {
+            params: Arc::new(VaPirusParams {
+                osc1_wave: EnumParam::new("Osc1 Wave", Osc1Wave::Saw),
+                drift: unit_param("Drift", 1.0),
+                ..Default::default()
+            }),
+            sample_rate: 48_000.0,
+            ..Default::default()
+        };
+        s.params.cutoff.smoothed.reset(3000.0);
+        s.params.gain.smoothed.reset(0.5);
+        s.voices[0] = Some(s.new_voice(None, 0, 60, 1.0));
+        let (mut l, mut r) = (vec![0.0; MAX_BLOCK_SIZE], vec![0.0; MAX_BLOCK_SIZE]);
+        for _ in 0..500 {
+            let mut out = [&mut l[..], &mut r[..]];
+            s.render(&mut out, 0, MAX_BLOCK_SIZE, 120.0, None);
+        }
+        let lpf = s.voices[0].unwrap().drift_lpf;
+        assert!(lpf[0].abs() < 0.25 && lpf[1].abs() < 0.25, "drift_lpf too large: {lpf:?}");
+        assert!(lpf[0] != 0.0 && lpf[1] != 0.0);
     }
 }
 

@@ -10,7 +10,8 @@ Updated 2026-11-17. Repo: github.com/eefsowa-source/va-pirus (private), last com
 | M3.5 | Sustain pedal, pitch bend, mod wheel vibrato, 3 ms steal fade | Unit tests; steal exercised in Live. CCs not tried with a real controller |
 | Trance features | Bar-locked LFO sync, LFO > Amp gate, osc2 supersaw, Bass Comp | 1/16 gate recorded in Live and measured |
 | M5 | 5 patches (`docs/patches.md`), user approved the sound | Recordings measured; user listening |
-| CPU | 13.2% -> 10.7% of one core, 16 voices of dual supersaw | Bench + offline A/B (lead nulls to -47 dB) |
+| CPU | 13.2% -> 10.7% -> 6.1% of one core, 16 voices of dual supersaw (interleaved ladders, BLEP4 naive-plus-edge oscillators) | Bench; interleaving alone nulled to -223 dB against the previous build |
+| Quality | Aliases -52..-62 dB -> -79..-86 dB (osc alone, 1-5 kHz fundamentals); cutoff interpolated per sample; levels, drive and PW ramp per block | Probe + `blep4_oscillators_keep_aliases_under_75_db`; A/B band deltas <= 0.64 dB (`target/ab/commercial`) |
 | W1 | Juno-style chorus, modes I/II, default Off | Unit tests + offline renders. Not yet switched on in Live |
 
 Tests: 17 pass (`cargo test --release --lib`). clap-validator: 32 pass, 4 known nih-plug state failures.

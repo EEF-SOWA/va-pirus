@@ -19,46 +19,72 @@ impl Rng {
     }
 }
 
-/// polyBLEP residual for a +2 step at phase 0; `t` is the phase in [0, 1), `dt` the increment.
-fn blep(t: f32, dt: f32) -> f32 {
-    if t < dt {
-        let x = t / dt;
-        2.0 * x - x * x - 1.0
-    } else if t > 1.0 - dt {
-        let x = (t - 1.0) / dt;
-        x * x + 2.0 * x + 1.0
-    } else {
-        0.0
-    }
+/// Integrated cubic B-spline BLEP: residual of a unit step that lands a fraction `d` in (0, 1]
+/// after sample m, for samples m-1, m, m+1, m+2. Twice the span of a 2-point polyBLEP, so
+/// harmonics that would fold back are ~20 dB lower.
+fn blep4(d: f32) -> [f32; 4] {
+    let e = 1.0 - d;
+    let p = |x: f32| 0.5 - x * (2.0 / 3.0) + x * x * x * (1.0 / 3.0 - x * 0.125);
+    let q = |x: f32| x * x * x * x * (1.0 / 24.0);
+    [q(e), p(d), -p(e), -q(d)]
 }
 
+/// Oscillators output one sample late, so a step can also correct the sample before it.
 #[derive(Clone, Copy, Default)]
 pub struct Osc {
     pub phase: f32,
+    /// Output being built for samples m-1, m, m+1, m+2
+    z: [f32; 4],
 }
 
 impl Osc {
+    pub fn new(phase: f32) -> Self {
+        Self { phase, z: [0.0; 4] }
+    }
+
     pub fn saw(&mut self, dt: f32) -> f32 {
         let t = self.phase;
-        self.advance(dt);
-        2.0 * t - 1.0 - blep(t, dt)
+        self.z[1] += 2.0 * t - 1.0;
+        let next = t + dt;
+        if next >= 1.0 {
+            self.phase = next - 1.0;
+            self.step((1.0 - t) / dt, -2.0);
+        } else {
+            self.phase = next;
+        }
+        self.shift()
     }
 
     /// Pulse with width `pw` in (0, 1), DC removed so PWM doesn't thump.
     pub fn pulse(&mut self, dt: f32, pw: f32) -> f32 {
         let t = self.phase;
-        self.advance(dt);
-        let naive = if t < pw { 1.0 } else { -1.0 };
-        // Phase measured from the falling edge at `pw`
-        let t2 = if t < pw { t - pw + 1.0 } else { t - pw };
-        naive + blep(t, dt) - blep(t2, dt) - (2.0 * pw - 1.0)
+        self.z[1] += if t < pw { 1.0 } else { -1.0 } - (2.0 * pw - 1.0);
+        let mut next = t + dt;
+        if t < pw && next >= pw {
+            self.step((pw - t) / dt, -2.0);
+        }
+        if next >= 1.0 {
+            next -= 1.0;
+            self.step((1.0 - t) / dt, 2.0);
+            // A narrow pulse at a high pitch can fall again before the next sample
+            if next >= pw {
+                self.step((1.0 - t + pw) / dt, -2.0);
+            }
+        }
+        self.phase = next;
+        self.shift()
     }
 
-    fn advance(&mut self, dt: f32) {
-        self.phase += dt;
-        if self.phase >= 1.0 {
-            self.phase -= 1.0;
+    fn step(&mut self, d: f32, h: f32) {
+        for (z, w) in self.z.iter_mut().zip(blep4(d)) {
+            *z += h * w;
         }
+    }
+
+    fn shift(&mut self) -> f32 {
+        let out = self.z[0];
+        self.z = [self.z[1], self.z[2], self.z[3], 0.0];
+        out
     }
 }
 
@@ -75,6 +101,22 @@ const SS_OFFSETS: [f32; 7] = [
 /// Pan per saw, alternated so the stereo image stays balanced.
 const SS_PAN: [f32; 7] = [-1.0, 0.66, -0.33, 0.0, 0.33, -0.66, 1.0];
 
+/// Szabo 2010 JP-8000 detune knob fit (x^0..x^11); evaluated in f64 to avoid cancellation.
+const SS_DETUNE_POLY: [f64; 12] = [
+    0.003_011_559_6,
+    0.671_741_763_4,
+    -24.187_882_439_1,
+    404.270_393_838_8,
+    -3_425.083_659_131_8,
+    17_019.951_858_008_0,
+    -53_046.964_275_187_5,
+    106_649.667_915_829_2,
+    -138_150.676_108_054_8,
+    111_363.480_872_936_8,
+    -50_818.865_204_592_4,
+    10_028.731_289_163_4,
+];
+
 /// Per-block supersaw settings, computed once so the per-sample loop is just multiplies.
 #[derive(Clone, Copy)]
 pub struct SupersawShape {
@@ -85,8 +127,16 @@ pub struct SupersawShape {
 impl SupersawShape {
     /// `detune`, `mix` and `spread` in [0, 1].
     pub fn new(detune: f32, mix: f32, spread: f32) -> Self {
-        // Squared so the lower half of the knob covers the usable 0-30 cent range finely
-        let d = detune * detune;
+        let d = if detune <= 0.0 {
+            0.0
+        } else {
+            let x = (detune as f64).clamp(0.0, 1.0);
+            let mut y = 0.0;
+            for &c in SS_DETUNE_POLY.iter().rev() {
+                y = y * x + c;
+            }
+            (y as f32).clamp(0.0, 1.0)
+        };
         let center = -0.553_66 * mix + 0.997_85;
         let side = -0.737_64 * mix * mix + 1.284_1 * mix + 0.044_372;
         let norm = 1.0 / (center * center + 6.0 * side * side).sqrt();
@@ -108,17 +158,35 @@ impl SupersawShape {
 
 #[derive(Clone, Copy, Default)]
 pub struct Supersaw {
-    pub saws: [Osc; 7],
+    pub phase: [f32; 7],
+    /// Stereo output being built for samples m-1, m, m+1, m+2, as in `Osc`
+    z: [[f32; 2]; 4],
 }
 
 impl Supersaw {
     pub fn tick(&mut self, dt: f32, shape: &SupersawShape) -> [f32; 2] {
-        let mut out = [0.0; 2];
+        let mut naive = [0.0; 2];
         for i in 0..7 {
-            let y = self.saws[i].saw((dt * shape.ratio[i]).min(0.45));
-            out[0] += y * shape.gain[i][0];
-            out[1] += y * shape.gain[i][1];
+            let dti = (dt * shape.ratio[i]).min(0.45);
+            let t = self.phase[i];
+            let y = 2.0 * t - 1.0;
+            naive[0] += y * shape.gain[i][0];
+            naive[1] += y * shape.gain[i][1];
+            let next = t + dti;
+            if next >= 1.0 {
+                self.phase[i] = next - 1.0;
+                for (z, w) in self.z.iter_mut().zip(blep4((1.0 - t) / dti)) {
+                    z[0] -= 2.0 * w * shape.gain[i][0];
+                    z[1] -= 2.0 * w * shape.gain[i][1];
+                }
+            } else {
+                self.phase[i] = next;
+            }
         }
+        self.z[1][0] += naive[0];
+        self.z[1][1] += naive[1];
+        let out = self.z[0];
+        self.z = [self.z[1], self.z[2], self.z[3], [0.0; 2]];
         out
     }
 }
@@ -132,28 +200,38 @@ fn sat(x: f32) -> f32 {
     2.0 * t * (27.0 + t2) / (27.0 + 9.0 * t2)
 }
 
-/// 4-pole TPT ladder (Zavalishin). The feedback is solved linearly, then the stage input
-/// is saturated.
-// shortcut: one-step nonlinear approximation, so heavy resonance sweeps are less smooth than a
-// Newton-solved ladder; add 2-3 Newton iterations if that is audible, at 2-3x the filter's CPU.
+/// Small asymmetric input bias so OTA stage saturation yields subtle even harmonics.
+const OTA_BIAS: f32 = 0.08;
+
+/// 4-pole TPT ladder with IR3109-style stage-0 OTA differential saturation.
+// shortcut: OTA nonlinearity sits on stage 0 only (where the input + feedback swing is largest)
+// with linear stages 1-3, saving ~4% CPU over saturating all four stages in series.
 #[derive(Clone, Copy, Default)]
 pub struct Ladder {
     s: [f32; 4],
 }
 
 impl Ladder {
-    /// `g` = tan(pi * fc / fs), `k` in [0, 4.2] (self-oscillates from 4). Returns (2-pole, 4-pole).
-    pub fn tick(&mut self, x: f32, g: f32, k: f32) -> (f32, f32) {
-        let gg = g / (1.0 + g);
-        let inv = 1.0 / (1.0 + g);
+    /// `gg` from `tpt_gg`, `k` in [0, 4.2] (self-oscillates from 4). Returns (2-pole, 4-pole).
+    pub fn tick(&mut self, x: f32, gg: f32, k: f32) -> (f32, f32) {
         let [s0, s1, s2, s3] = self.s;
-        // The 4-pole output written as gg^4 * u + (terms from the current states)
-        let sigma = (gg * gg * gg * s0 + gg * gg * s1 + gg * s2 + s3) * inv;
+        // The 4-pole output written as gg^4 * u + (terms from the current states); 1 - gg = 1 / (1 + g)
+        let sigma = (gg * gg * gg * s0 + gg * gg * s1 + gg * s2 + s3) * (1.0 - gg);
         let g4 = gg * gg * gg * gg;
-        let mut v = sat((x - k * sigma) / (1.0 + k * g4));
+        // Reciprocal first, so the feedback path waits on a multiply instead of a divide
+        let den = 1.0 / (1.0 + k * g4);
+        let mut v = sat((x - k * sigma) * den);
+        // Slope <= 1 everywhere and >= 0 up to |u| <= 4.08 (feedback clamp keeps |v - s| <= 4)
+        let sat_bias = OTA_BIAS - 0.02 * OTA_BIAS * OTA_BIAS * OTA_BIAS;
         let mut taps = [0.0; 4];
         for i in 0..4 {
-            let w = (v - self.s[i]) * gg;
+            let d = if i == 0 {
+                let u = v - self.s[0] + OTA_BIAS;
+                (u - 0.02 * u * u * u) - sat_bias
+            } else {
+                v - self.s[i]
+            };
+            let w = d * gg;
             let y = w + self.s[i];
             self.s[i] = y + w;
             taps[i] = y;
@@ -354,19 +432,22 @@ pub struct ChorusCoefs {
     lp: f32,
     wet_target: f32,
     wet_c: f32,
-    samples_per_ms: f32,
+    min_samples: f32,
+    span_samples: f32,
 }
 
 impl ChorusCoefs {
-    /// `rate_hz`: None turns the chorus off (with a short fade).
-    pub fn new(rate_hz: Option<f32>, sr: f32) -> Self {
+    /// `rate_and_sweep`: `(rate_hz, min_ms, max_ms)`, or `None` to turn the chorus off.
+    pub fn new(rate_and_sweep: Option<(f32, f32, f32)>, sr: f32) -> Self {
+        let (rate_hz, min_ms, max_ms) = rate_and_sweep.unwrap_or((0.0, CHORUS_MIN_MS, CHORUS_MAX_MS));
         Self {
-            inc: rate_hz.unwrap_or(0.0) / sr,
+            inc: rate_hz / sr,
             // BBD filtering: about 8 kHz, two poles
             lp: 1.0 - (-2.0 * PI * 8000.0 / sr).exp(),
-            wet_target: if rate_hz.is_some() { 1.0 } else { 0.0 },
+            wet_target: if rate_and_sweep.is_some() { 1.0 } else { 0.0 },
             wet_c: exp_coef(0.01, sr, 1.0),
-            samples_per_ms: sr / 1000.0,
+            min_samples: min_ms * sr / 1000.0,
+            span_samples: (max_ms - min_ms) * sr / 1000.0,
         }
     }
 }
@@ -398,7 +479,8 @@ impl Default for Chorus {
 impl Chorus {
     pub fn process(&mut self, x: [f32; 2], c: &ChorusCoefs) -> [f32; 2] {
         // Always written, so turning the chorus on doesn't replay stale audio
-        self.buf[self.pos] = 0.5 * (x[0] + x[1]);
+        // Soft-clip BBD input (no compander in the Juno chorus; warms hot chords)
+        self.buf[self.pos] = sat(0.5 * (x[0] + x[1]));
         self.wet += (c.wet_target - self.wet) * c.wet_c;
         let out = if self.wet < 1e-5 {
             x
@@ -407,7 +489,7 @@ impl Chorus {
             self.phase = (self.phase + c.inc).fract();
             let mut y = [0.0; 2];
             for (ch, t) in [tri, 1.0 - tri].into_iter().enumerate() {
-                let d = (CHORUS_MIN_MS + (CHORUS_MAX_MS - CHORUS_MIN_MS) * t) * c.samples_per_ms;
+                let d = c.min_samples + c.span_samples * t;
                 // shortcut: linear read loses some top end, which the 8 kHz BBD lowpass hides
                 let rp = self.pos as f32 + CHORUS_LEN as f32 - d;
                 let i = rp as usize;
@@ -457,7 +539,7 @@ mod tests {
     fn ladder_self_oscillates_at_cutoff() {
         let mut f = Ladder::default();
         let fc = 1000.0;
-        let g = (PI * fc / FS).tan();
+        let g = tpt_gg(fc, FS);
         let out: Vec<f32> = (0..FS as usize)
             .map(|n| f.tick(if n == 0 { 1.0 } else { 0.0 }, g, 4.2).1)
             .collect();
@@ -470,7 +552,7 @@ mod tests {
 
     #[test]
     fn input_gain_of_one_plus_k_restores_ladder_dc_gain() {
-        let g = (PI * 1000.0 / FS).tan();
+        let g = tpt_gg(1000.0, FS);
         let k = 3.5;
         let dc = |in_gain: f32| {
             let mut f = Ladder::default();
@@ -492,7 +574,7 @@ mod tests {
     #[test]
     fn ladder_stays_finite_at_extremes() {
         let mut f = Ladder::default();
-        let g = (PI * 0.45).tan();
+        let g = tpt_gg(0.45 * FS, FS);
         let mut osc = Osc::default();
         for _ in 0..96_000 {
             let (a, b) = f.tick(osc.saw(0.3) * 16.0, g, 4.2);
@@ -542,7 +624,7 @@ mod tests {
         let sr = 48_000.0;
         let mut ch = Chorus::default();
         let mut osc = Osc::default();
-        let on = ChorusCoefs::new(Some(0.513), sr);
+        let on = ChorusCoefs::new(Some((0.513, CHORUS_MIN_MS, CHORUS_MAX_MS)), sr);
         let n = sr as usize * 4;
         let (mut l, mut r, mut dry) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
         for i in 0..n {
@@ -588,5 +670,78 @@ mod tests {
         // FS is the 2x rate here, so the output Nyquist is FS / 4
         assert!((tone(4_000.0) - 0.707).abs() < 0.01);
         assert!(tone(0.4 * FS) < 1e-3);
+    }
+
+    #[test]
+    fn ota_ladder_generates_even_harmonics_when_driven() {
+        let mut f = Ladder::default();
+        let g = tpt_gg(4000.0, FS);
+        let hz = 220.0;
+        let n = 4096usize;
+        let mut y = Vec::with_capacity(n);
+        for i in 0..n * 2 {
+            let s = (2.0 * PI * hz * i as f32 / FS).sin() * 2.5;
+            let (_, lp4) = f.tick(s, g, 0.5);
+            if i >= n {
+                y.push(lp4);
+            }
+        }
+        let proj = |freq: f32| {
+            let (mut c, mut s) = (0.0f32, 0.0f32);
+            for (i, &v) in y.iter().enumerate() {
+                let a = 2.0 * PI * freq * i as f32 / FS;
+                c += v * a.cos();
+                s += v * a.sin();
+            }
+            (c * c + s * s).sqrt() / n as f32
+        };
+        assert!(proj(hz * 2.0) > proj(hz) * 1e-3, "missing 2nd harmonic");
+    }
+
+    #[test]
+    fn szabo_detune_curve_is_zero_at_zero_and_unity_at_one() {
+        assert_eq!(SupersawShape::new(0.0, 0.5, 0.5).ratio, [1.0; 7]);
+        assert!((SupersawShape::new(1.0, 0.5, 0.5).ratio[0] - (1.0 + SS_OFFSETS[0])).abs() < 1e-4);
+    }
+
+    /// Worst non-harmonic bin below 20 kHz, in dB under the strongest bin (Blackman-Harris DFT).
+    fn alias_db(x: &[f32], f0: f32, sr: f32) -> f32 {
+        let n = x.len();
+        let a = [0.35875f64, 0.48829, 0.14128, 0.01168];
+        let tau = 2.0 * std::f64::consts::PI;
+        let w: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = tau * i as f64 / n as f64;
+                x[i] as f64 * (a[0] - a[1] * t.cos() + a[2] * (2.0 * t).cos() - a[3] * (3.0 * t).cos())
+            })
+            .collect();
+        let bin = sr / n as f32;
+        let (mut peak, mut worst) = (0.0f64, 0.0f64);
+        for k in 8..(20_000.0 / bin) as usize {
+            let (re, im) = w.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| {
+                let ph = tau * (k * i % n) as f64 / n as f64;
+                (re + v * ph.cos(), im - v * ph.sin())
+            });
+            let mag = (re * re + im * im).sqrt();
+            let h = k as f32 * bin / f0;
+            if (h - h.round()).abs() * f0 > 8.0 * bin {
+                worst = worst.max(mag);
+            }
+            peak = peak.max(mag);
+        }
+        (20.0 * (worst / peak).log10()) as f32
+    }
+
+    #[test]
+    fn blep4_oscillators_keep_aliases_under_75_db() {
+        let sr = 48_000.0;
+        for (f0, pulse) in [(2093.0, false), (3136.0, true), (5274.0, false)] {
+            let (mut o, mut d) = (Osc::default(), Decimator::default());
+            let dt = f0 / (2.0 * sr);
+            let mut tick = || if pulse { o.pulse(dt, 0.3) } else { o.saw(dt) };
+            let x: Vec<f32> = (0..8192).map(|_| { let a = tick(); d.down(a, tick()) }).collect();
+            let db = alias_db(&x[4096..], f0, sr);
+            assert!(db < -75.0, "{f0} Hz pulse={pulse}: aliases at {db:.1} dB");
+        }
     }
 }

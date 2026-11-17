@@ -854,7 +854,7 @@ fn draw_top_bar(
     // One small cycling button: mood is set once, it does not need prime space
     let idx = Mood::ALL.iter().position(|&(m, _)| m == ui_state.mood).unwrap_or(0);
     let name = Mood::ALL[idx].1;
-    let mood_rect = Rect::from_min_size(pos2(rect.left() + 560.0, rect.center().y - 12.0), vec2(84.0, 24.0));
+    let mood_rect = Rect::from_min_size(pos2(rect.left() + 548.0, rect.center().y - 12.0), vec2(84.0, 24.0));
     let resp = ui.interact(mood_rect, ui.id().with("mood"), Sense::click());
     if resp.clicked() {
         ui_state.mood = Mood::ALL[(idx + 1) % Mood::ALL.len()].0;
@@ -880,13 +880,13 @@ fn draw_top_bar(
     p.text(pos2(mood_rect.left() + 22.0, mood_rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(11.0), pal.text_2);
 
     ui.painter().text(
-        pos2(rect.left() + 674.0, rect.center().y),
+        pos2(rect.left() + 650.0, rect.center().y),
         Align2::LEFT_CENTER,
         "CHORUS",
         FontId::proportional(10.0),
         pal.text_2,
     );
-    let chorus_rect = Rect::from_min_size(pos2(rect.left() + 724.0, rect.center().y - 12.0), vec2(114.0, 24.0));
+    let chorus_rect = Rect::from_min_size(pos2(rect.left() + 698.0, rect.center().y - 12.0), vec2(142.0, 24.0));
     draw_segmented(
         ui,
         chorus_rect,
@@ -895,10 +895,15 @@ fn draw_top_bar(
         pal,
         "MASTER",
         "Chorus",
-        "Juno-style stereo BBD chorus: I is gentle shimmer, II is lush trance width.",
+        "Juno-style stereo BBD chorus: I gentle shimmer, II lush width, I+II fast ensemble.",
         pal.osc,
-        &[("Off", ChorusMode::Off), ("I", ChorusMode::I), ("II", ChorusMode::II)],
-        3,
+        &[
+            ("Off", ChorusMode::Off),
+            ("I", ChorusMode::I),
+            ("II", ChorusMode::II),
+            ("I+II", ChorusMode::IAndII),
+        ],
+        4,
         hover,
     );
 

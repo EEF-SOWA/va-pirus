@@ -19,6 +19,7 @@ clap-validator: 32 passed, 4 failed. The failures (`state-invalid-random`, `stat
 - M0 done (2026-11-17, Live 12.4.7 VST3): loads, plays, editor opens, duplicated track restores all 40 params.
 - M3.5 done: sustain pedal (CC64), pitch bend (range param), mod wheel to vibrato, 3 ms fade on voice steal (20 slots for 16 voices). A 20-note cluster at -15 dB gain peaked at -1.5 dBFS in Live (default is now -18 dB to cover Bass Comp).
 - LFO sync locks to the host bar while playing (checked by recording a 1/16 square gate in Live: open/closed windows alternate at -20/-150 dB from the downbeat). LFO > Amp is the trance gate.
-- Osc2 can be a second supersaw (shares detune/mix/spread). Bass Comp (default 50%) adds back the bass the ladder loses at high resonance. 16 voices of dual supersaw: 10.7% of one core (`cargo test --release bench -- --nocapture --test-threads=1`).
+- Osc2 can be a second supersaw (shares detune/mix/spread). Bass Comp (default 50%) adds back the bass the ladder loses at high resonance. 16 voices of dual supersaw: 6.1% of one core on an M1 Pro (`cargo test --release bench -- --nocapture --test-threads=1`).
+- Oscillators use a 4-point B-spline BLEP at 2x: aliases stay under -75 dB below 20 kHz up to a 5 kHz fundamental (test `blep4_oscillators_keep_aliases_under_75_db`). The ladders of all voices run interleaved per sample, since one ladder alone is bound by its feedback latency.
 - Known: typing a value into Live's Hz param box (e.g. `1234`) is rejected; dragging and automation work.
 - M5 done: 5 patches in `docs/patches.md`. Next: M4 editor, see `docs/gui-roadmap.md`.
