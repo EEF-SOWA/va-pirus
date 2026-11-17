@@ -617,6 +617,9 @@ impl VaPirus {
     ) {
         let p = &self.params;
         let len = end - start;
+        if len == 0 {
+            return;
+        }
         let sr = self.sample_rate;
         let fs = sr * OS as f32;
         let inv_fs = 1.0 / fs;
@@ -756,6 +759,7 @@ impl VaPirus {
         // Oscillators fill one filter input per lane, voice by voice. The ladders then run all
         // lanes side by side: one ladder waits on its own feedback and runs ~5x slower alone.
         let mut lanes = [0usize; VOICE_SLOTS * 2];
+        let mut ladders = [Ladder::default(); VOICE_SLOTS * 2];
         let mut n_lanes = 0;
         for (slot, voice) in self.voices.iter_mut().enumerate() {
             let Some(v) = voice else { continue };
@@ -844,19 +848,17 @@ impl VaPirus {
                 v.hpf[1] = v.hpf[0];
             }
             lanes[n_lanes] = slot * 2;
+            ladders[n_lanes] = v.ladder[0];
             n_lanes += 1;
             if !mono {
                 lanes[n_lanes] = slot * 2 + 1;
+                ladders[n_lanes] = v.ladder[1];
                 n_lanes += 1;
             }
         }
 
-        let mut ladders = [Ladder::default(); VOICE_SLOTS * 2];
-        for (l, &lane) in lanes[..n_lanes].iter().enumerate() {
-            ladders[l] = self.voices[lane / 2].as_ref().unwrap().ladder[lane % 2];
-        }
-        for i in 0..len {
-            let k = res[i] * 4.2;
+        for (i, &r_val) in res.iter().enumerate().take(len) {
+            let k = r_val * 4.2;
             for n in i * OS..(i + 1) * OS {
                 for (l, &lane) in lanes[..n_lanes].iter().enumerate() {
                     let (lp2, lp4) = ladders[l].tick(self.lane_x[lane][n], self.lane_gg[lane / 2][i], k);
@@ -865,10 +867,11 @@ impl VaPirus {
             }
         }
         for (l, &lane) in lanes[..n_lanes].iter().enumerate() {
-            let v = self.voices[lane / 2].as_mut().unwrap();
-            v.ladder[lane % 2] = ladders[l];
-            if mono {
-                v.ladder[1] = ladders[l];
+            if let Some(v) = self.voices[lane / 2].as_mut() {
+                v.ladder[lane % 2] = ladders[l];
+                if mono {
+                    v.ladder[1] = ladders[l];
+                }
             }
         }
         for &lane in &lanes[..n_lanes] {
@@ -910,11 +913,14 @@ impl VaPirus {
                 blk_peak[c] = blk_peak[c].max(s.abs());
             }
         }
-        for c in 0..2 {
+        for (p, &pk) in self.peak.iter().zip(&blk_peak) {
             // Positive finite f32 bits sort monotonically, so fetch_max tracks the inter-frame peak
-            if blk_peak[c].is_finite() {
-                self.peak[c].fetch_max(blk_peak[c].to_bits(), Ordering::Relaxed);
+            if pk.is_finite() {
+                p.fetch_max(pk.to_bits(), Ordering::Relaxed);
             }
+        }
+        if self.editor_state.is_open() && (blk_peak[0] > 1e-4 || blk_peak[1] > 1e-4) {
+            self.repaint.request_repaint();
         }
     }
 
@@ -1028,8 +1034,8 @@ impl VaPirus {
         } else {
             // Only when more steals than spare slots land within one fade: cut the oldest
             (0..VOICE_SLOTS)
-                .min_by_key(|&i| self.voices[i].as_ref().unwrap().internal_voice_id)
-                .unwrap()
+                .min_by_key(|&i| self.voices[i].as_ref().map_or(0, |v| v.internal_voice_id))
+                .unwrap_or(0)
         };
         self.voices[slot]
             .replace(voice)
@@ -1368,6 +1374,55 @@ mod tests {
         let lpf = s.voices[0].unwrap().drift_lpf;
         assert!(lpf[0].abs() < 0.25 && lpf[1].abs() < 0.25, "drift_lpf too large: {lpf:?}");
         assert!(lpf[0] != 0.0 && lpf[1] != 0.0);
+    }
+
+    #[test]
+    fn renders_cleanly_across_sample_rates_and_block_sizes() {
+        for sr in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            for blk in [0usize, 1, 7, 16, 31, 64] {
+                let mut s = VaPirus {
+                    params: Arc::new(VaPirusParams {
+                        osc2_wave: EnumParam::new("Osc2 Wave", Osc2Wave::Supersaw),
+                        osc2_level: unit_param("Osc2 Level", 0.5),
+                        sub_level: unit_param("Sub Level", 0.3),
+                        noise_level: unit_param("Noise Level", 0.1),
+                        chorus: EnumParam::new("Chorus", ChorusMode::IAndII),
+                        glide: ms_param("Glide", 25.0, 2000.0),
+                        ..Default::default()
+                    }),
+                    sample_rate: sr,
+                    ..Default::default()
+                };
+                s.params.cutoff.smoothed.reset(3500.0);
+                s.params.resonance.smoothed.reset(0.7);
+                s.params.gain.smoothed.reset(0.25);
+                s.params.ss_detune.smoothed.reset(0.5);
+                s.params.ss_mix.smoothed.reset(0.6);
+                s.params.ss_spread.smoothed.reset(0.8);
+                s.params.hpf.smoothed.reset(40.0);
+                for i in 0..18u8 {
+                    s.note_on(Some(i as i32), 0, 48 + i, 0.9);
+                }
+                let n = 512;
+                let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+                if blk == 0 {
+                    let mut out = [&mut l[..], &mut r[..]];
+                    s.render(&mut out, 0, 0, 138.0, Some(0.0));
+                    continue;
+                }
+                let mut start = 0;
+                while start < n {
+                    let end = (start + blk).min(n);
+                    let mut out = [&mut l[..], &mut r[..]];
+                    s.render(&mut out, start, end, 138.0, Some(start as f64 / sr as f64));
+                    start = end;
+                }
+                assert!(
+                    l.iter().chain(&r).all(|x| x.is_finite() && x.abs() < 10.0),
+                    "non-finite or out-of-bounds at sr={sr}, blk={blk}"
+                );
+            }
+        }
     }
 }
 

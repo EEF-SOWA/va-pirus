@@ -200,6 +200,16 @@ fn sat(x: f32) -> f32 {
     2.0 * t * (27.0 + t2) / (27.0 + 9.0 * t2)
 }
 
+/// Keeps decaying filter state out of the subnormal range when FTZ is off (e.g. in `cargo test`).
+#[inline(always)]
+fn flush(x: f32) -> f32 {
+    if x.abs() < 1e-20 {
+        0.0
+    } else {
+        x
+    }
+}
+
 /// Small asymmetric input bias so OTA stage saturation yields subtle even harmonics.
 const OTA_BIAS: f32 = 0.08;
 
@@ -224,17 +234,17 @@ impl Ladder {
         // Slope <= 1 everywhere and >= 0 up to |u| <= 4.08 (feedback clamp keeps |v - s| <= 4)
         let sat_bias = OTA_BIAS - 0.02 * OTA_BIAS * OTA_BIAS * OTA_BIAS;
         let mut taps = [0.0; 4];
-        for i in 0..4 {
+        for (i, (s, tap)) in self.s.iter_mut().zip(&mut taps).enumerate() {
             let d = if i == 0 {
-                let u = v - self.s[0] + OTA_BIAS;
+                let u = v - *s + OTA_BIAS;
                 (u - 0.02 * u * u * u) - sat_bias
             } else {
-                v - self.s[i]
+                v - *s
             };
             let w = d * gg;
-            let y = w + self.s[i];
-            self.s[i] = y + w;
-            taps[i] = y;
+            let y = w + *s;
+            *s = y + w;
+            *tap = y;
             v = y;
         }
         (taps[1], taps[3])
@@ -405,11 +415,11 @@ impl Decimator {
     /// `x0` is the earlier of the two oversampled samples.
     pub fn down(&mut self, x0: f32, x1: f32) -> f32 {
         let (mut a, mut b) = (x1, x0);
-        for i in 0..8 {
+        for (i, (&c, st)) in HALFBAND.iter().zip(&mut self.state).enumerate() {
             let v = if i % 2 == 0 { &mut a } else { &mut b };
-            let [x1, y1] = self.state[i];
-            let y = HALFBAND[i] * (*v - y1) + x1;
-            self.state[i] = [*v, y];
+            let [x1, y1] = *st;
+            let y = flush(c * (*v - y1) + x1);
+            *st = [flush(*v), y];
             *v = y;
         }
         0.5 * (a + b)
@@ -480,7 +490,7 @@ impl Chorus {
     pub fn process(&mut self, x: [f32; 2], c: &ChorusCoefs) -> [f32; 2] {
         // Always written, so turning the chorus on doesn't replay stale audio
         // Soft-clip BBD input (no compander in the Juno chorus; warms hot chords)
-        self.buf[self.pos] = sat(0.5 * (x[0] + x[1]));
+        self.buf[self.pos] = flush(sat(0.5 * (x[0] + x[1])));
         self.wet += (c.wet_target - self.wet) * c.wet_c;
         let out = if self.wet < 1e-5 {
             x
@@ -498,7 +508,7 @@ impl Chorus {
                 let b = self.buf[(i + 1) % CHORUS_LEN];
                 let mut w = a + (b - a) * f;
                 for s in self.lp[ch].iter_mut() {
-                    *s += (w - *s) * c.lp;
+                    *s = flush(*s + (w - *s) * c.lp);
                     w = *s;
                 }
                 let makeup = 1.0 - self.wet * (1.0 - CHORUS_MAKEUP);
@@ -516,6 +526,20 @@ mod tests {
     use super::*;
 
     const FS: f32 = 96_000.0;
+
+    #[test]
+    fn bus_decimator_and_chorus_flush_subnormals_to_zero() {
+        let mut dec = Decimator::default();
+        let mut ch = Chorus::default();
+        let ch_c = ChorusCoefs::new(Some((0.513, CHORUS_MIN_MS, CHORUS_MAX_MS)), 48_000.0);
+        for i in 0..20_000 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let d = dec.down(x, x);
+            let _ = ch.process([d, d], &ch_c);
+        }
+        assert!(dec.state.iter().flatten().all(|&v| v == 0.0));
+        assert!(ch.lp.iter().flatten().all(|&v| v == 0.0));
+    }
 
     fn rms(x: &[f32]) -> f32 {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()

@@ -6,13 +6,15 @@ Voice: supersaw (7 saws) / saw / pulse + osc2 + sub + noise -> 6 dB HPF -> TPT l
 
 ```bash
 cargo test --release --lib -- --nocapture   # DSP tests + 16-voice CPU figure
-cargo xtask bundle va_pirus --release
+cargo clippy --all-targets -- -D warnings
+cargo xtask bundle-universal va_pirus --release
 # rm first: cp -R into an existing bundle nests it and hosts silently skip it
 rm -rf ~/Library/Audio/Plug-Ins/VST3/"VA Pirus.vst3" && cp -R "target/bundled/VA Pirus.vst3" ~/Library/Audio/Plug-Ins/VST3/
+pluginval --strictness-level 10 --validate "target/bundled/VA Pirus.vst3"
 clap-validator validate --only-failed "target/bundled/VA Pirus.clap"
 ```
 
-clap-validator: 36 passed, 0 failed, 8 skipped (nice-plug fixed the four state tests that failed under nih-plug).
+pluginval (strictness 10): SUCCESS. clap-validator: 36 passed, 0 failed, 8 skipped.
 
 ## Status
 - M1-M3 DSP written and unit-tested: oscillators, ladder, envelopes, LFO, poly/mono-legato, glide, drift. Generic slider UI.

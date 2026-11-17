@@ -37,14 +37,12 @@ enum Mood {
     #[default]
     NeonDawn,
     Sunrise,
-    Vfd,
 }
 
 impl Mood {
-    const ALL: [(Self, &'static str); 3] = [
+    const ALL: [(Self, &'static str); 2] = [
         (Self::NeonDawn, "Dawn"),
         (Self::Sunrise, "Sunrise"),
-        (Self::Vfd, "VFD"),
     ];
 }
 
@@ -129,32 +127,6 @@ fn palette(mood: Mood) -> Palette {
             play: Color32::from_rgb(218, 178, 255),
             master: Color32::from_rgb(255, 236, 158),
         },
-        Mood::Vfd => Palette {
-            sky_top: Color32::from_rgb(5, 9, 13),
-            sky_mid: Color32::from_rgb(7, 15, 21),
-            sky_bot: Color32::from_rgb(9, 22, 28),
-            glow_left: Color32::from_rgb(42, 245, 210),
-            glow_right: Color32::from_rgb(80, 210, 255),
-            glow_horizon: Color32::from_rgb(42, 245, 210),
-            card_bg: Color32::from_rgba_unmultiplied(8, 15, 20, 235),
-            card_border: Color32::from_rgba_unmultiplied(46, 220, 196, 48),
-            card_rim: Color32::from_rgba_unmultiplied(140, 255, 240, 20),
-            well_bg: Color32::from_rgba_unmultiplied(4, 9, 12, 245),
-            well_border: Color32::from_rgba_unmultiplied(46, 220, 196, 40),
-            knob_body: Color32::from_rgb(12, 22, 28),
-            knob_inner: Color32::from_rgb(18, 32, 40),
-            track_off: Color32::from_rgba_unmultiplied(70, 180, 168, 36),
-            text_1: Color32::from_rgb(214, 255, 248),
-            text_2: Color32::from_rgb(122, 198, 188),
-            text_dim: Color32::from_rgb(68, 120, 114),
-            osc: Color32::from_rgb(42, 245, 210),
-            filter: Color32::from_rgb(112, 232, 255),
-            flt_env: Color32::from_rgb(112, 232, 255),
-            amp_env: Color32::from_rgb(255, 196, 92),
-            lfo: Color32::from_rgb(138, 212, 255),
-            play: Color32::from_rgb(138, 212, 255),
-            master: Color32::from_rgb(255, 196, 92),
-        },
     }
 }
 
@@ -238,8 +210,6 @@ impl NiceEguiApp for VaEditor {
             return;
         };
         let setter = gui_ctx.param_setter();
-        // Meters decay between blocks, so the open window keeps repainting
-        ui.ctx().request_repaint();
         let params = self.params.clone();
         let peak = self.peak.clone();
         let ui_state = &mut self.ui_state;
@@ -260,6 +230,14 @@ impl NiceEguiApp for VaEditor {
         ui_state.peak_r = raw_r.max(ui_state.peak_r * fall);
         ui_state.hold_l = raw_l.max(ui_state.hold_l * hold_fall);
         ui_state.hold_r = raw_r.max(ui_state.hold_r * hold_fall);
+        for v in [&mut ui_state.peak_l, &mut ui_state.peak_r, &mut ui_state.hold_l, &mut ui_state.hold_r] {
+            if *v <= 1e-4 {
+                *v = 0.0;
+            }
+        }
+        if ui_state.peak_l > 0.0 || ui_state.peak_r > 0.0 || ui_state.hold_l > 0.0 || ui_state.hold_r > 0.0 {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
 
         let pal = palette(ui_state.mood);
         let mut hover: Option<HoverInfo> = None;
@@ -290,8 +268,8 @@ impl NiceEguiApp for VaEditor {
 
                 let r2_y = r1_y + r1_h + gap;
                 let r2_h = 236.0;
-                let fenv_w = 232.0;
-                let aenv_w = 276.0;
+                let fenv_w = 246.0;
+                let aenv_w = 246.0;
                 let lfo_w = 300.0;
                 let play_w = content_w - fenv_w - aenv_w - lfo_w - gap * 3.0;
 
@@ -420,7 +398,7 @@ fn paint_card(
             pos2(rect.left() + 23.0 + title_w + 10.0, rect.top() + 18.5),
             Align2::LEFT_CENTER,
             purpose,
-            FontId::proportional(10.5),
+            FontId::proportional(11.0),
             pal.text_2,
         );
     }
@@ -635,7 +613,7 @@ fn draw_knob<P: Param>(
 
     let lbl_color = if spec.enabled { pal.text_2 } else { pal.text_dim };
     let val_color = if spec.enabled { pal.text_1 } else { pal.text_dim };
-    let val_sz = if spec.radius <= 18.0 { 9.0 } else { 10.0 };
+    let val_sz = 11.0;
     let lbl_off = if spec.radius <= 18.0 { 9.5 } else if spec.radius > 30.0 { 16.0 } else { 11.0 };
     let val_off = if spec.radius <= 18.0 { 21.0 } else if spec.radius > 30.0 { 29.0 } else { 24.0 };
     if spec.compact_horizontal {
@@ -644,14 +622,14 @@ fn draw_knob<P: Param>(
             pos2(tx, rect.center().y - 7.0),
             Align2::LEFT_CENTER,
             spec.label,
-            FontId::proportional(10.5),
+            FontId::proportional(11.0),
             lbl_color,
         );
         painter.text(
             pos2(tx, rect.center().y + 7.5),
             Align2::LEFT_CENTER,
             shown_val,
-            FontId::monospace(10.5),
+            FontId::monospace(11.0),
             val_color,
         );
     } else {
@@ -659,7 +637,7 @@ fn draw_knob<P: Param>(
             pos2(rect.center().x, dial_center.y + spec.radius + lbl_off),
             Align2::CENTER_CENTER,
             spec.label,
-            FontId::proportional(10.5),
+            FontId::proportional(11.0),
             lbl_color,
         );
         painter.text(
@@ -672,6 +650,7 @@ fn draw_knob<P: Param>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_vslider<P: Param>(
     ui: &mut Ui,
     rect: Rect,
@@ -742,14 +721,14 @@ fn draw_vslider<P: Param>(
         pos2(rect.center().x, track_bot + 15.0),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(10.0),
+        FontId::proportional(11.0),
         pal.text_2,
     );
     painter.text(
         pos2(rect.center().x, track_bot + 27.0),
         Align2::CENTER_CENTER,
         compact_val(&val_str),
-        FontId::monospace(9.0),
+        FontId::monospace(11.0),
         pal.text_1,
     );
 }
@@ -762,6 +741,7 @@ fn compact_val(raw: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_segmented<T: Enum + PartialEq + Copy + 'static>(
     ui: &mut Ui,
     rect: Rect,
@@ -828,7 +808,7 @@ fn draw_segmented<T: Enum + PartialEq + Copy + 'static>(
             btn.center(),
             Align2::CENTER_CENTER,
             opt_lbl,
-            FontId::proportional(if options.len() > 4 { 10.0 } else { 10.5 }),
+            FontId::proportional(11.0),
             if selected { pal.text_1 } else { pal.text_2 },
         );
     }
@@ -870,13 +850,13 @@ fn draw_top_bar(
         pos2(rect.left() + 19.0, rect.center().y + 11.5),
         Align2::LEFT_CENTER,
         "EUPHORIC TRANCE SYNTH",
-        FontId::proportional(9.0),
+        FontId::proportional(11.0),
         pal.osc,
     );
 
     // Plain text, not pills: the flow is a map, not a row of buttons
     let flow = ["OSC", "FILTER", "AMP", "CHORUS", "OUT"];
-    let mut fx = rect.left() + 186.0;
+    let mut fx = rect.left() + 206.0;
     for (idx, &name) in flow.iter().enumerate() {
         let r = painter.text(pos2(fx, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(11.0), pal.text_2);
         fx = r.right() + 6.0;
@@ -899,7 +879,7 @@ fn draw_top_bar(
             section: "THEME",
             label: "Mood",
             value: name.to_owned(),
-            help: "Click to cycle the panel colours: Dawn, Sunrise, VFD.",
+            help: "Click to toggle the panel mood between Dawn and Sunrise.",
             accent: pal.master,
         });
     }
@@ -918,7 +898,7 @@ fn draw_top_bar(
         pos2(rect.left() + 650.0, rect.center().y),
         Align2::LEFT_CENTER,
         "CHORUS",
-        FontId::proportional(10.0),
+        FontId::proportional(11.0),
         pal.text_2,
     );
     let chorus_rect = Rect::from_min_size(pos2(rect.left() + 698.0, rect.center().y - 12.0), vec2(142.0, 24.0));
@@ -1043,7 +1023,7 @@ fn draw_osc_section(
         pos2(r1.left(), r1.top() + 9.0),
         Align2::LEFT_CENTER,
         "OSC 1",
-        FontId::proportional(10.0),
+        FontId::proportional(11.0),
         pal.osc,
     );
     draw_segmented(
@@ -1160,7 +1140,7 @@ fn draw_osc_section(
         pos2(r2.left(), r2.top() + 9.0),
         Align2::LEFT_CENTER,
         "OSC 2",
-        FontId::proportional(10.0),
+        FontId::proportional(11.0),
         pal.osc,
     );
     draw_segmented(
@@ -1183,7 +1163,7 @@ fn draw_osc_section(
     );
 
     let k2_x = r2.left() + 104.0;
-    let k2_w = (r2.right() - k2_x) / 6.0;
+    let k2_w = (r2.right() - k2_x) / 7.0;
     let k2_rect = |i: usize| Rect::from_min_size(pos2(k2_x + i as f32 * k2_w, r2.top() + 6.0), vec2(k2_w, 86.0));
 
     draw_knob(
@@ -1197,7 +1177,7 @@ fn draw_osc_section(
             label: "Level",
             help: "Oscillator 2 mix level (0% skips Osc 2 CPU cost completely).",
             accent: pal.osc,
-            radius: 19.5,
+            radius: 17.5,
             bipolar: false,
             enabled: true,
             compact_horizontal: false,
@@ -1216,7 +1196,7 @@ fn draw_osc_section(
             label: "Semi",
             help: "Oscillator 2 coarse pitch in semitones (-24 to +24 st, +/-12 for octaves).",
             accent: pal.osc,
-            radius: 19.5,
+            radius: 17.5,
             bipolar: true,
             enabled: o2_on,
             compact_horizontal: false,
@@ -1235,7 +1215,7 @@ fn draw_osc_section(
             label: "Fine",
             help: "Oscillator 2 fine detune in cents (-100 to +100 ct).",
             accent: pal.osc,
-            radius: 19.5,
+            radius: 17.5,
             bipolar: true,
             enabled: o2_on,
             compact_horizontal: false,
@@ -1251,10 +1231,10 @@ fn draw_osc_section(
         pal,
         KnobSpec {
             section: "OSC",
-            label: "Pulse Width",
+            label: "PW",
             help: "Duty cycle of Pulse waves (50% = hollow square; lower = nasal/reedy).",
             accent: pal.osc,
-            radius: 19.5,
+            radius: 17.5,
             bipolar: false,
             enabled: any_pulse,
             compact_horizontal: false,
@@ -1273,7 +1253,7 @@ fn draw_osc_section(
             label: "Sub",
             help: "Square sub-oscillator one octave below Osc 1 for low-end punch.",
             accent: pal.osc,
-            radius: 19.5,
+            radius: 17.5,
             bipolar: false,
             enabled: true,
             compact_horizontal: false,
@@ -1292,7 +1272,26 @@ fn draw_osc_section(
             label: "Noise",
             help: "White noise generator for transient air, plucks, and hi-end shimmer.",
             accent: pal.osc,
-            radius: 19.5,
+            radius: 17.5,
+            bipolar: false,
+            enabled: true,
+            compact_horizontal: false,
+            value_override: None,
+        },
+        hover,
+    );
+    draw_knob(
+        ui,
+        k2_rect(6),
+        &params.drift,
+        setter,
+        pal,
+        KnobSpec {
+            section: "OSC",
+            label: "Drift",
+            help: "Per-voice analog pitch & cutoff tolerance and slow in-note wander.",
+            accent: pal.osc,
+            radius: 17.5,
             bipolar: false,
             enabled: true,
             compact_horizontal: false,
@@ -1336,8 +1335,8 @@ fn draw_supersaw_scope(painter: &Painter, rect: Rect, params: &VaPirusParams, pa
     painter.text(
         pos2(rect.center().x, rect.bottom() - 8.0),
         Align2::CENTER_CENTER,
-        if active { "7-SAW SPREAD" } else { "SUPERSAW OFF" },
-        FontId::proportional(8.5),
+        if active { "7-SAW" } else { "OFF" },
+        FontId::proportional(11.0),
         if active { pal.text_2 } else { pal.text_dim },
     );
 }
@@ -1391,7 +1390,7 @@ fn draw_filter_section(
         pos2(cutoff_rect.center().x, body.top() + 146.0),
         Align2::CENTER_CENTER,
         "SLOPE",
-        FontId::proportional(9.5),
+        FontId::proportional(11.0),
         pal.text_2,
     );
     let slope_rect = Rect::from_min_size(pos2(body.left() + 8.0, body.top() + 156.0), vec2(hero_w - 16.0, 30.0));
@@ -1592,12 +1591,13 @@ fn draw_filter_scope(painter: &Painter, rect: Rect, params: &VaPirusParams, pal:
     painter.text(
         pos2(rect.center().x, rect.bottom() - 6.5),
         Align2::CENTER_CENTER,
-        "RESPONSE",
-        FontId::proportional(8.0),
+        "CURVE",
+        FontId::proportional(11.0),
         pal.text_2,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_adsr_scope(
     painter: &Painter,
     rect: Rect,
@@ -1728,8 +1728,7 @@ fn draw_amp_env_section(
         pal,
     );
 
-    let left_w = body.width() - 62.0;
-    let scope = Rect::from_min_size(body.min, vec2(left_w, 58.0));
+    let scope = Rect::from_min_size(body.min, vec2(body.width(), 58.0));
     draw_adsr_scope(
         ui.painter(),
         scope,
@@ -1743,34 +1742,13 @@ fn draw_amp_env_section(
 
     let sl_top = scope.bottom() + 6.0;
     let sl_h = body.bottom() - sl_top;
-    let sw = left_w / 4.0;
+    let sw = body.width() / 4.0;
     let sl_rect = |i: usize| Rect::from_min_size(pos2(body.left() + i as f32 * sw, sl_top), vec2(sw, sl_h));
 
     draw_vslider(ui, sl_rect(0), &params.amp_attack, setter, pal, "AMP ENV", "Attack", "Volume fade-in time (0-3 ms for crisp plucks).", pal.amp_env, hover);
     draw_vslider(ui, sl_rect(1), &params.amp_decay, setter, pal, "AMP ENV", "Decay", "Time to fall from peak volume to Sustain.", pal.amp_env, hover);
     draw_vslider(ui, sl_rect(2), &params.amp_sustain, setter, pal, "AMP ENV", "Sustain", "Held volume while key is down (0% for plucks).", pal.amp_env, hover);
     draw_vslider(ui, sl_rect(3), &params.amp_release, setter, pal, "AMP ENV", "Release", "Volume tail after releasing the key.", pal.amp_env, hover);
-
-    let vel_rect = Rect::from_min_size(pos2(body.left() + left_w + 4.0, body.top() + 44.0), vec2(58.0, 96.0));
-    draw_knob(
-        ui,
-        vel_rect,
-        &params.vel_amp,
-        setter,
-        pal,
-        KnobSpec {
-            section: "AMP ENV",
-            label: "Vel > Amp",
-            help: "How strongly MIDI note velocity controls note loudness.",
-            accent: pal.amp_env,
-            radius: 19.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
 }
 
 fn draw_lfo_scope(painter: &Painter, rect: Rect, shape: LfoShape, pal: &Palette) {
@@ -1982,7 +1960,7 @@ fn draw_play_section(
         ui.painter(),
         rect,
         "PLAY",
-        "Voicing, glide & drift",
+        "Voicing, glide & velocity",
         pal.play,
         pal,
     );
@@ -2029,13 +2007,13 @@ fn draw_play_section(
     draw_knob(
         ui,
         cell(1, 0),
-        &params.drift,
+        &params.vel_amp,
         setter,
         pal,
         KnobSpec {
             section: "PLAY",
-            label: "Drift",
-            help: "Per-voice analog pitch & cutoff tolerance for organic warmth.",
+            label: "Amp Vel",
+            help: "How strongly MIDI note velocity controls note loudness.",
             accent: pal.play,
             radius: 16.5,
             bipolar: false,
