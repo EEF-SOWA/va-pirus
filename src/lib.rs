@@ -63,6 +63,13 @@ pub enum LfoSync {
 }
 
 #[derive(Enum, PartialEq, Clone, Copy)]
+pub enum ChorusMode {
+    Off,
+    I,
+    II,
+}
+
+#[derive(Enum, PartialEq, Clone, Copy)]
 pub enum VoiceMode {
     Poly,
     #[name = "Mono Legato"]
@@ -167,6 +174,8 @@ pub struct VaPirusParams {
     drift: FloatParam,
     #[id = "gain"]
     gain: FloatParam,
+    #[id = "chorus"]
+    chorus: EnumParam<ChorusMode>,
 }
 
 fn unit_param(name: &str, default: f32) -> FloatParam {
@@ -282,6 +291,8 @@ impl Default for VaPirusParams {
             .with_unit(" dB")
             .with_value_to_string(formatters::v2s_f32_gain_to_db(1))
             .with_string_to_value(formatters::s2v_f32_gain_to_db()),
+            // Off by default so projects saved before the chorus existed sound the same
+            chorus: EnumParam::new("Chorus", ChorusMode::Off),
         }
     }
 }
@@ -331,6 +342,7 @@ pub struct VaPirus {
     /// LFO > Amp gain after a ~1 ms smoother, so a square gate doesn't click.
     lfo_gate: f32,
     decimators: [Decimator; 2],
+    chorus: Chorus,
     sustain: bool,
     /// Pitch bend in [-1, 1], scaled by the bend range at render time.
     bend: f32,
@@ -351,6 +363,7 @@ impl Default for VaPirus {
             lfo_phase: 0.0,
             lfo_gate: 1.0,
             decimators: Default::default(),
+            chorus: Chorus::default(),
             sustain: false,
             bend: 0.0,
             mod_wheel: 0.0,
@@ -421,6 +434,7 @@ impl Plugin for VaPirus {
         self.lfo_phase = 0.0;
         self.lfo_gate = 1.0;
         self.decimators = Default::default();
+        self.chorus = Chorus::default();
     }
 
     fn process(
@@ -710,10 +724,23 @@ impl VaPirus {
             }
         }
 
-        for c in 0..2 {
-            for i in 0..len {
-                let y = self.decimators[c].down(bus[c][i * OS], bus[c][i * OS + 1]);
-                output[c][start + i] = y * gain[i] * gate[i];
+        let chorus_c = ChorusCoefs::new(
+            match self.params.chorus.value() {
+                ChorusMode::Off => None,
+                // Juno-60 measured rates; the manual says 0.5 and 0.83 Hz
+                ChorusMode::I => Some(0.513),
+                ChorusMode::II => Some(0.863),
+            },
+            sr,
+        );
+        for i in 0..len {
+            let mut y = [0.0; 2];
+            for (c, y) in y.iter_mut().enumerate() {
+                *y = self.decimators[c].down(bus[c][i * OS], bus[c][i * OS + 1]);
+            }
+            let y = self.chorus.process(y, &chorus_c);
+            for c in 0..2 {
+                output[c][start + i] = y[c] * gain[i] * gate[i];
             }
         }
     }
@@ -1064,6 +1091,29 @@ mod tests {
         let off_beat = render_gated(0.125);
         assert!(rms(&off_beat[500..2800]) < 1e-3);
         assert!(rms(&off_beat[3500..5800]) > 0.01);
+    }
+
+    #[test]
+    fn mono_patch_without_chorus_has_identical_channels() {
+        let mut s = VaPirus {
+            params: Arc::new(VaPirusParams {
+                osc1_wave: EnumParam::new("Osc1 Wave", Osc1Wave::Saw),
+                ..Default::default()
+            }),
+            sample_rate: 48_000.0,
+            ..Default::default()
+        };
+        s.params.cutoff.smoothed.reset(3000.0);
+        s.params.gain.smoothed.reset(0.5);
+        s.voices[0] = Some(s.new_voice(None, 0, 57, 1.0));
+        let n = MAX_BLOCK_SIZE * 100;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+            let mut out = [&mut l[..], &mut r[..]];
+            s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0, None);
+        }
+        assert!(l.iter().any(|x| x.abs() > 1e-3));
+        assert_eq!(l, r);
     }
 
     #[test]

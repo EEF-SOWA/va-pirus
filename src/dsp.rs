@@ -338,6 +338,97 @@ impl Decimator {
     }
 }
 
+/// Holds 5.35 ms up to 384 kHz.
+const CHORUS_LEN: usize = 4096;
+/// Juno-60 BBD sweep for modes I and II (measured, pendragon-andyh/Juno60).
+const CHORUS_MIN_MS: f32 = 1.66;
+const CHORUS_MAX_MS: f32 = 5.35;
+/// Wet level against dry 1.0 (Juno-60 measured about -1.6 dB).
+const CHORUS_WET: f32 = 0.85;
+/// Dry plus decorrelated wet at 0.85 is about +2.4 dB; this takes it back so "on" isn't just louder.
+const CHORUS_MAKEUP: f32 = 0.76;
+
+/// Per-block chorus settings.
+pub struct ChorusCoefs {
+    inc: f32,
+    lp: f32,
+    wet_target: f32,
+    wet_c: f32,
+    samples_per_ms: f32,
+}
+
+impl ChorusCoefs {
+    /// `rate_hz`: None turns the chorus off (with a short fade).
+    pub fn new(rate_hz: Option<f32>, sr: f32) -> Self {
+        Self {
+            inc: rate_hz.unwrap_or(0.0) / sr,
+            // BBD filtering: about 8 kHz, two poles
+            lp: 1.0 - (-2.0 * PI * 8000.0 / sr).exp(),
+            wet_target: if rate_hz.is_some() { 1.0 } else { 0.0 },
+            wet_c: exp_coef(0.01, sr, 1.0),
+            samples_per_ms: sr / 1000.0,
+        }
+    }
+}
+
+/// Juno-style chorus: mono into one delay line, two taps on one triangle LFO, the right tap
+/// inverted. Dry stays stereo.
+pub struct Chorus {
+    buf: [f32; CHORUS_LEN],
+    pos: usize,
+    phase: f32,
+    /// Two cascaded one-poles per tap
+    lp: [[f32; 2]; 2],
+    /// Smoothed 0..1 on/off
+    wet: f32,
+}
+
+impl Default for Chorus {
+    fn default() -> Self {
+        Self {
+            buf: [0.0; CHORUS_LEN],
+            pos: 0,
+            phase: 0.0,
+            lp: [[0.0; 2]; 2],
+            wet: 0.0,
+        }
+    }
+}
+
+impl Chorus {
+    pub fn process(&mut self, x: [f32; 2], c: &ChorusCoefs) -> [f32; 2] {
+        // Always written, so turning the chorus on doesn't replay stale audio
+        self.buf[self.pos] = 0.5 * (x[0] + x[1]);
+        self.wet += (c.wet_target - self.wet) * c.wet_c;
+        let out = if self.wet < 1e-5 {
+            x
+        } else {
+            let tri = 1.0 - (2.0 * self.phase - 1.0).abs();
+            self.phase = (self.phase + c.inc).fract();
+            let mut y = [0.0; 2];
+            for (ch, t) in [tri, 1.0 - tri].into_iter().enumerate() {
+                let d = (CHORUS_MIN_MS + (CHORUS_MAX_MS - CHORUS_MIN_MS) * t) * c.samples_per_ms;
+                // shortcut: linear read loses some top end, which the 8 kHz BBD lowpass hides
+                let rp = self.pos as f32 + CHORUS_LEN as f32 - d;
+                let i = rp as usize;
+                let f = rp - i as f32;
+                let a = self.buf[i % CHORUS_LEN];
+                let b = self.buf[(i + 1) % CHORUS_LEN];
+                let mut w = a + (b - a) * f;
+                for s in self.lp[ch].iter_mut() {
+                    *s += (w - *s) * c.lp;
+                    w = *s;
+                }
+                let makeup = 1.0 - self.wet * (1.0 - CHORUS_MAKEUP);
+                y[ch] = (x[ch] + w * CHORUS_WET * self.wet) * makeup;
+            }
+            y
+        };
+        self.pos = (self.pos + 1) % CHORUS_LEN;
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +535,42 @@ mod tests {
             e.tick(&c);
         }
         assert!(e.is_off());
+    }
+
+    #[test]
+    fn chorus_widens_without_getting_louder() {
+        let sr = 48_000.0;
+        let mut ch = Chorus::default();
+        let mut osc = Osc::default();
+        let on = ChorusCoefs::new(Some(0.513), sr);
+        let n = sr as usize * 4;
+        let (mut l, mut r, mut dry) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        for i in 0..n {
+            let x = osc.saw(220.0 / sr) * 0.5;
+            let [a, b] = ch.process([x, x], &on);
+            (l[i], r[i], dry[i]) = (a, b, x);
+        }
+        let tail = n / 4..n;
+        let corr = {
+            let (a, b) = (&l[tail.clone()], &r[tail.clone()]);
+            let dot = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f32>();
+            dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+        };
+        assert!(corr < 0.98, "chorus should decorrelate L/R: {corr}");
+        let gain_db = 20.0 * (rms(&l[tail.clone()]) / rms(&dry[tail.clone()])).log10();
+        assert!(gain_db.abs() < 1.5, "chorus changed level by {gain_db} dB");
+        assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn chorus_off_is_transparent_and_fits_384k() {
+        let mut ch = Chorus::default();
+        let off = ChorusCoefs::new(None, 48_000.0);
+        for i in 0..1000 {
+            let x = [(i as f32 * 0.01).sin(), (i as f32 * 0.013).cos()];
+            assert_eq!(ch.process(x, &off), x);
+        }
+        assert!(CHORUS_MAX_MS * 384.0 < (CHORUS_LEN - 2) as f32);
     }
 
     #[test]
