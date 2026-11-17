@@ -92,10 +92,10 @@ fn palette(mood: Mood) -> Palette {
             text_dim: Color32::from_rgb(106, 114, 152),
             osc: Color32::from_rgb(64, 236, 255),
             filter: Color32::from_rgb(255, 96, 218),
-            flt_env: Color32::from_rgb(176, 138, 255),
+            flt_env: Color32::from_rgb(255, 96, 218),
             amp_env: Color32::from_rgb(255, 174, 96),
-            lfo: Color32::from_rgb(68, 245, 200),
-            play: Color32::from_rgb(118, 176, 255),
+            lfo: Color32::from_rgb(176, 138, 255),
+            play: Color32::from_rgb(176, 138, 255),
             master: Color32::from_rgb(255, 208, 116),
         },
         Mood::Sunrise => Palette {
@@ -118,10 +118,10 @@ fn palette(mood: Mood) -> Palette {
             text_dim: Color32::from_rgb(154, 120, 134),
             osc: Color32::from_rgb(255, 232, 180),
             filter: Color32::from_rgb(255, 148, 186),
-            flt_env: Color32::from_rgb(218, 178, 255),
+            flt_env: Color32::from_rgb(255, 148, 186),
             amp_env: Color32::from_rgb(255, 194, 102),
-            lfo: Color32::from_rgb(156, 244, 228),
-            play: Color32::from_rgb(255, 164, 132),
+            lfo: Color32::from_rgb(218, 178, 255),
+            play: Color32::from_rgb(218, 178, 255),
             master: Color32::from_rgb(255, 236, 158),
         },
         Mood::Vfd => Palette {
@@ -144,9 +144,9 @@ fn palette(mood: Mood) -> Palette {
             text_dim: Color32::from_rgb(68, 120, 114),
             osc: Color32::from_rgb(42, 245, 210),
             filter: Color32::from_rgb(112, 232, 255),
-            flt_env: Color32::from_rgb(255, 186, 82),
-            amp_env: Color32::from_rgb(96, 255, 168),
-            lfo: Color32::from_rgb(42, 245, 210),
+            flt_env: Color32::from_rgb(112, 232, 255),
+            amp_env: Color32::from_rgb(255, 196, 92),
+            lfo: Color32::from_rgb(138, 212, 255),
             play: Color32::from_rgb(138, 212, 255),
             master: Color32::from_rgb(255, 196, 92),
         },
@@ -256,7 +256,7 @@ pub fn create(
                     let r2_h = 236.0;
                     let fenv_w = 232.0;
                     let aenv_w = 276.0;
-                    let lfo_w = 276.0;
+                    let lfo_w = 300.0;
                     let play_w = content_w - fenv_w - aenv_w - lfo_w - gap * 3.0;
 
                     let fenv_rect = Rect::from_min_size(pos2(full.left() + pad, r2_y), vec2(fenv_w, r2_h));
@@ -334,13 +334,13 @@ fn paint_sky_backdrop(painter: &Painter, rect: Rect, pal: &Palette) {
         pos2(rect.left() + rect.width() * 0.24, rect.top() + rect.height() * 0.28),
         310.0,
         pal.glow_left,
-        34,
+        20,
     );
     paint_bloom(
         pos2(rect.left() + rect.width() * 0.72, rect.top() + rect.height() * 0.30),
         330.0,
         pal.glow_right,
-        38,
+        22,
     );
     paint_bloom(
         pos2(rect.left() + rect.width() * 0.52, rect.bottom() - 20.0),
@@ -368,7 +368,6 @@ fn paint_card(
     );
     let bar = Rect::from_min_size(pos2(rect.left() + 12.0, rect.top() + 10.0), vec2(3.5, 16.0));
     painter.rect_filled(bar, CornerRadius::same(2), accent);
-    painter.rect_filled(bar.expand(2.5), CornerRadius::same(4), with_alpha(accent, 36));
 
     painter.text(
         pos2(rect.left() + 23.0, rect.top() + 18.0),
@@ -553,8 +552,12 @@ fn draw_knob<P: Param>(
     );
 
     let arc_from = if spec.bipolar { a_start + a_sweep * 0.5 } else { a_start };
-    if spec.enabled {
+    // Glow only on the hero knob and the one under the hand, so hierarchy survives the neon
+    let lit = spec.radius > 30.0 || response.hovered() || response.dragged();
+    if spec.enabled && lit {
         paint_glow_arc(painter, dial_center, arc_r, arc_from, a_val, active_color, 2.4);
+    } else if spec.enabled {
+        paint_arc(painter, dial_center, arc_r, arc_from, a_val, stroke(2.4, active_color));
     } else {
         paint_arc(painter, dial_center, arc_r, arc_from, a_val, stroke(2.2, pal.text_dim));
     }
@@ -809,10 +812,21 @@ fn draw_top_bar(
     let cr = CornerRadius::same(10);
     painter.rect_filled(rect, cr, pal.card_bg);
     painter.rect_stroke(rect, cr, stroke(1.0, pal.card_border), StrokeKind::Inside);
-    painter.line_segment(
-        [pos2(rect.left() + 14.0, rect.top() + 1.0), pos2(rect.right() - 14.0, rect.top() + 1.0)],
-        stroke(1.0, pal.card_rim),
-    );
+    // Signature: sunrise line across the top, the four section hues in signal order
+    let line = Rect::from_min_max(pos2(rect.left() + 10.0, rect.top()), pos2(rect.right() - 10.0, rect.top() + 2.0));
+    let stops = [pal.osc, pal.lfo, pal.filter, pal.amp_env];
+    let mut mesh = Mesh::default();
+    for (i, &c) in stops.iter().enumerate() {
+        let x = line.left() + line.width() * i as f32 / (stops.len() - 1) as f32;
+        push_vtx(&mut mesh, pos2(x, line.top()), c);
+        push_vtx(&mut mesh, pos2(x, line.bottom()), c);
+    }
+    for i in 0..stops.len() as u32 - 1 {
+        let b = i * 2;
+        mesh.add_triangle(b, b + 1, b + 3);
+        mesh.add_triangle(b, b + 3, b + 2);
+    }
+    painter.add(Shape::mesh(mesh));
 
     let title_pos = pos2(rect.left() + 18.0, rect.center().y - 6.0);
     painter.text(title_pos, Align2::LEFT_CENTER, "VA PIRUS", display_font(20.0), with_alpha(pal.osc, 80));
@@ -825,61 +839,45 @@ fn draw_top_bar(
         pal.osc,
     );
 
+    // Plain text, not pills: the flow is a map, not a row of buttons
     let flow = ["OSC", "FILTER", "AMP", "CHORUS", "OUT"];
-    let flow_colors = [pal.osc, pal.filter, pal.amp_env, pal.lfo, pal.master];
-    let mut fx = rect.left() + 178.0;
-    for (idx, (&name, &col)) in flow.iter().zip(&flow_colors).enumerate() {
-        let w = name.len() as f32 * 6.5 + 14.0;
-        let pill = Rect::from_center_size(pos2(fx + w * 0.5, rect.center().y), vec2(w, 20.0));
-        painter.rect_filled(pill, CornerRadius::same(10), with_alpha(col, 24));
-        painter.rect_stroke(pill, CornerRadius::same(10), stroke(1.0, with_alpha(col, 90)), StrokeKind::Inside);
-        painter.text(pill.center(), Align2::CENTER_CENTER, name, FontId::proportional(9.5), pal.text_1);
-        fx += w + 4.0;
+    let mut fx = rect.left() + 186.0;
+    for (idx, &name) in flow.iter().enumerate() {
+        let r = painter.text(pos2(fx, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(11.0), pal.text_2);
+        fx = r.right() + 6.0;
         if idx + 1 < flow.len() {
-            painter.text(pos2(fx + 3.0, rect.center().y), Align2::CENTER_CENTER, "›", FontId::proportional(13.0), pal.text_2);
-            fx += 10.0;
+            let a = painter.text(pos2(fx, rect.center().y), Align2::LEFT_CENTER, "›", FontId::proportional(12.0), pal.text_dim);
+            fx = a.right() + 6.0;
         }
     }
 
-    let mood_rect = Rect::from_min_size(pos2(rect.left() + 506.0, rect.center().y - 12.0), vec2(150.0, 24.0));
-    let mood_ui = ui.new_child(UiBuilder::new().max_rect(mood_rect).id_salt("mood"));
-    let mw = (mood_rect.width() - 6.0) / 3.0;
-    for (i, &(m, name)) in Mood::ALL.iter().enumerate() {
-        let b = Rect::from_min_size(pos2(mood_rect.left() + i as f32 * (mw + 3.0), mood_rect.top()), vec2(mw, 24.0));
-        let resp = mood_ui.interact(b, mood_ui.id().with(i), Sense::click());
-        let active = ui_state.mood == m;
-        if resp.clicked() {
-            ui_state.mood = m;
-        }
-        if resp.hovered() {
-            *hover = Some(HoverInfo {
-                section: "THEME",
-                label: "Mood",
-                value: name.to_owned(),
-                help: "Switch visual mood between Neon Dawn, Sunrise, and VFD display.",
-                accent: pal.master,
-            });
-        }
-        let cr = CornerRadius::same(6);
-        mood_ui.painter().rect_filled(
-            b,
-            cr,
-            if active { blend(pal.well_bg, pal.master, 0.24) } else { pal.well_bg },
-        );
-        mood_ui.painter().rect_stroke(
-            b,
-            cr,
-            stroke(if active { 1.3 } else { 1.0 }, if active { pal.master } else { pal.well_border }),
-            StrokeKind::Inside,
-        );
-        mood_ui.painter().text(
-            b.center(),
-            Align2::CENTER_CENTER,
-            name,
-            FontId::proportional(10.0),
-            if active { pal.text_1 } else { pal.text_2 },
-        );
+    // One small cycling button: mood is set once, it does not need prime space
+    let idx = Mood::ALL.iter().position(|&(m, _)| m == ui_state.mood).unwrap_or(0);
+    let name = Mood::ALL[idx].1;
+    let mood_rect = Rect::from_min_size(pos2(rect.left() + 560.0, rect.center().y - 12.0), vec2(84.0, 24.0));
+    let resp = ui.interact(mood_rect, ui.id().with("mood"), Sense::click());
+    if resp.clicked() {
+        ui_state.mood = Mood::ALL[(idx + 1) % Mood::ALL.len()].0;
     }
+    if resp.hovered() {
+        *hover = Some(HoverInfo {
+            section: "THEME",
+            label: "Mood",
+            value: name.to_owned(),
+            help: "Click to cycle the panel colours: Dawn, Sunrise, VFD.",
+            accent: pal.master,
+        });
+    }
+    let p = ui.painter();
+    p.rect_filled(mood_rect, CornerRadius::same(6), pal.well_bg);
+    p.rect_stroke(
+        mood_rect,
+        CornerRadius::same(6),
+        stroke(1.0, if resp.hovered() { pal.master } else { pal.well_border }),
+        StrokeKind::Inside,
+    );
+    p.circle_filled(pos2(mood_rect.left() + 12.0, mood_rect.center().y), 3.5, pal.master);
+    p.text(pos2(mood_rect.left() + 22.0, mood_rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(11.0), pal.text_2);
 
     ui.painter().text(
         pos2(rect.left() + 674.0, rect.center().y),
