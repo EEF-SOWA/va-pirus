@@ -1,0 +1,41 @@
+# VA Pirus progress
+
+Updated 2026-11-17. Repo: github.com/eefsowa-source/va-pirus (private), last commit `45f2878`.
+
+## Done
+| Milestone | What | Verified by |
+|---|---|---|
+| M0 | Loads, plays, editor opens, state restores in Live 12.4.7 (VST3) | Live session via ableton-cli |
+| M1-M3 | Supersaw/saw/pulse + osc2 + sub + noise, HPF, TPT ladder 12/24 dB, 2 ADSRs, LFO, poly/mono legato, glide, drift | Unit tests |
+| M3.5 | Sustain pedal, pitch bend, mod wheel vibrato, 3 ms steal fade | Unit tests; steal exercised in Live. CCs not tried with a real controller |
+| Trance features | Bar-locked LFO sync, LFO > Amp gate, osc2 supersaw, Bass Comp | 1/16 gate recorded in Live and measured |
+| M5 | 5 patches (`docs/patches.md`), user approved the sound | Recordings measured; user listening |
+| CPU | 13.2% -> 10.7% of one core, 16 voices of dual supersaw | Bench + offline A/B (lead nulls to -47 dB) |
+| W1 | Juno-style chorus, modes I/II, default Off | Unit tests + offline renders. Not yet switched on in Live |
+
+Tests: 17 pass (`cargo test --release --lib`). clap-validator: 32 pass, 4 known nih-plug state failures.
+
+## Open
+- **W3 (uncommitted, in working tree)**: osc2 gets its own drift offset (`osc2_drift_ratio` in `src/lib.rs`). Waiting for the user to compare `target/ab/w3/*_old_off.wav` vs `*_new_off.wav`. Commit if liked, `git checkout src/lib.rs` if not.
+- **Chorus not heard yet**: compare `target/ab/pad_chorus_{off,I,II}.wav` and `lead_chorus_{off,I,II}.wav` (level-matched within 0.7 dB).
+- **W2 dropped**: supersaw HPF at f0 measured as removing only the fundamental (-3 dB), no benefit.
+- **W4 deferred**: per-stage filter saturation. Single source, changes the filter sound the user likes. Decide after the GUI exists.
+- **GUI (M4)**: `src/editor.rs` (untracked) is written: knobs, vertical sliders, segmented selectors, scopes, peak meter, moods Dawn/Sunrise/VFD, layout test covers all params (18 tests pass; bundle built and installed). Not yet opened in Live and not yet matched to the v3 mockup (mockup dropped VFD, moved Drift/Amp Vel, bipolar arcs). Roadmap in `docs/gui-roadmap.md` is stale (43 params; 44 now).
+
+## GUI direction: suggestion (not yet chosen by the user)
+Structure is settled in the roadmap: JP-8000-style labeled sections, signal-flow order, vertical sliders for envelopes, one fixed-size screen, drawn with egui shapes only (no image assets, so scaling stays sharp). What is open is color and mood.
+
+Recommended, in order:
+1. **JP structure + night-trance colors**: dark navy-to-violet panel, cyan/magenta accents, thin knobs with a glowing arc. Reads well, fits "euphoric", moderate effort.
+2. **JP structure + sunrise background**: dawn gradient (navy -> pink -> orange) behind white line controls. Strongest identity for an uplifting-trance synth.
+3. **JP structure + VFD display**: black glass with glowing teal readouts. Easiest of the three, looks good in a dark studio.
+
+Considered and not recommended: warm analog with wood panels (needs texture images, blurs when scaled), bio-lab green (cold, fights the warm sound), laser show (empty until curve displays exist), pixel theme (belongs to multi-fx-rack). Full list of 15 directions was brainstormed in chat; the user has not picked.
+
+References are for structure and mood only. Do not copy any product's artwork, colors or logos. The name resembles a well-known hardware synth line; keep the look clearly distinct from it.
+
+**User direction (2026-11-17)**: user-friendly first, with a cyberpunk + euphoric mood. Mockup: https://claude.ai/artifact/CLuqLsg8R5xrcgP3kGzL2K (one panel, all 44 controls, moods Neon Dawn / Sunrise / VFD switchable in Tweaks). Friendly choices in it: full-word labels (Low cut, Bass keep, Key follow), a one-line purpose per section, every value shown, a help bar for the hovered control, signal-flow arrow, chorus and output in the top bar.
+
+**Review applied (v3)**: mood Neon Dawn (Sunrise kept as alt, VFD dropped: one colour loses section cues). Bipolar knobs (Osc2 Pitch, Fine, Env amount) fill from 12 o'clock. LFO Rate is a real knob; dim it when Sync is not Free. Amp env uses full labels; Amp velocity moved to Play, Drift moved to Osc "Add" row. Min text 11px. Interface-size button removed (nih_plug_egui resize unverified). Output meter kept: needs a peak value passed from the audio thread to the editor.
+
+**Next step (superseded by the mockup)**: user picks 2-3 directions -> one HTML page with the same panel layout mocked in each -> user picks one -> G1 (widgets) in `src/editor.rs`.

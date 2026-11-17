@@ -1,9 +1,11 @@
 use nih_plug::prelude::*;
-use nih_plug_egui::{create_egui_editor, egui, widgets::generic_ui, EguiState};
+use nih_plug_egui::EguiState;
 use std::f32::consts::PI;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 mod dsp;
+mod editor;
 use dsp::*;
 
 const NUM_VOICES: usize = 16;
@@ -222,7 +224,7 @@ fn hz_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 impl Default for VaPirusParams {
     fn default() -> Self {
         Self {
-            editor_state: EguiState::from_size(420, 640),
+            editor_state: EguiState::from_size(editor::PANEL_W, editor::PANEL_H),
 
             osc1_wave: EnumParam::new("Osc1 Wave", Osc1Wave::Supersaw),
             osc1_level: unit_param("Osc1 Level", 0.8),
@@ -347,6 +349,7 @@ pub struct VaPirus {
     /// Pitch bend in [-1, 1], scaled by the bend range at render time.
     bend: f32,
     mod_wheel: f32,
+    peak: Arc<[AtomicU32; 2]>,
 }
 
 impl Default for VaPirus {
@@ -367,6 +370,7 @@ impl Default for VaPirus {
             sustain: false,
             bend: 0.0,
             mod_wheel: 0.0,
+            peak: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
         }
     }
 }
@@ -398,18 +402,15 @@ impl Plugin for VaPirus {
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        let params = self.params.clone();
-        // shortcut: generic slider list; the sectioned knob panel is milestone M4
-        create_egui_editor(
-            self.params.editor_state.clone(),
-            (),
-            |_, _| {},
-            move |egui_ctx, setter, _| {
-                egui::CentralPanel::default().show(egui_ctx, |ui| {
-                    generic_ui::create(ui, params.clone(), setter, generic_ui::GenericSlider);
-                });
-            },
-        )
+        // Old sets saved the generic slider UI's 420x640 size; ignore undersized persisted state
+        // so the panel never opens clipped.
+        let (w, h) = self.params.editor_state.size();
+        let state = if w < editor::PANEL_W || h < editor::PANEL_H {
+            EguiState::from_size(editor::PANEL_W, editor::PANEL_H)
+        } else {
+            self.params.editor_state.clone()
+        };
+        editor::create(self.params.clone(), state, self.peak.clone())
     }
 
     fn initialize(
@@ -435,6 +436,8 @@ impl Plugin for VaPirus {
         self.lfo_gate = 1.0;
         self.decimators = Default::default();
         self.chorus = Chorus::default();
+        self.peak[0].store(0, Ordering::Relaxed);
+        self.peak[1].store(0, Ordering::Relaxed);
     }
 
     fn process(
@@ -733,6 +736,7 @@ impl VaPirus {
             },
             sr,
         );
+        let mut blk_peak = [0.0f32; 2];
         for i in 0..len {
             let mut y = [0.0; 2];
             for (c, y) in y.iter_mut().enumerate() {
@@ -740,7 +744,15 @@ impl VaPirus {
             }
             let y = self.chorus.process(y, &chorus_c);
             for c in 0..2 {
-                output[c][start + i] = y[c] * gain[i] * gate[i];
+                let s = y[c] * gain[i] * gate[i];
+                output[c][start + i] = s;
+                blk_peak[c] = blk_peak[c].max(s.abs());
+            }
+        }
+        for c in 0..2 {
+            // Positive finite f32 bits sort monotonically, so fetch_max tracks the inter-frame peak
+            if blk_peak[c].is_finite() {
+                self.peak[c].fetch_max(blk_peak[c].to_bits(), Ordering::Relaxed);
             }
         }
     }
@@ -1125,6 +1137,21 @@ mod tests {
         assert!(!s.voices[0].unwrap().amp_env.is_releasing());
         s.set_sustain(false);
         assert!(s.voices[0].unwrap().amp_env.is_releasing());
+    }
+
+    #[test]
+    fn gui_layout_covers_all_params() {
+        let params = VaPirusParams::default();
+        let mut expected: Vec<String> = params
+            .param_map()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .filter(|id| id != "editor-state")
+            .collect();
+        let mut actual: Vec<String> = editor::LAYOUT_PARAM_IDS.iter().map(|s| (*s).to_owned()).collect();
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected);
     }
 }
 
