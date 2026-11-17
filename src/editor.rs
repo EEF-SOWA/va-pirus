@@ -14,6 +14,7 @@ use nice_plug_egui::{
     RepaintNotifier,
 };
 
+use crate::presets::PRESETS;
 use crate::{ChorusMode, LfoShape, LfoSync, Osc1Wave, Osc2Wave, Slope, VaPirusParams, VoiceMode};
 
 pub const PANEL_W: u32 = 1040;
@@ -146,6 +147,11 @@ struct EditorUiState {
     hold_l: f32,
     hold_r: f32,
     last_time: f64,
+    /// Selected factory preset by index into presets::PRESETS; None until the user picks one.
+    preset: Option<usize>,
+    preset_open: bool,
+    /// Where the dropdown button was drawn last frame; anchors the popup menu.
+    preset_btn: Option<Rect>,
 }
 
 /// Titles use this family; body text and values use egui's Proportional and Monospace slots.
@@ -288,6 +294,7 @@ impl NiceEguiApp for VaEditor {
                     vec2(content_w, 30.0),
                 );
                 draw_help_bar(ui.painter(), help_rect, &pal, hover.as_ref());
+                draw_preset_menu(ui, full, ui_state, &params, &setter, &pal);
             });
     }
 }
@@ -856,17 +863,59 @@ fn draw_top_bar(
         pal.osc,
     );
 
-    // Plain text, not pills: the flow is a map, not a row of buttons
-    let flow = ["OSC", "FILTER", "AMP", "CHORUS", "OUT"];
-    let mut fx = rect.left() + 206.0;
-    for (idx, &name) in flow.iter().enumerate() {
-        let r = painter.text(pos2(fx, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(11.0), pal.text_2);
-        fx = r.right() + 6.0;
-        if idx + 1 < flow.len() {
-            let a = painter.text(pos2(fx, rect.center().y), Align2::LEFT_CENTER, "›", FontId::proportional(12.0), pal.text_dim);
-            fx = a.right() + 6.0;
-        }
+    // Preset dropdown. The signal-flow map it replaces moved to the help bar.
+    let preset_rect =
+        Rect::from_min_size(pos2(rect.left() + 206.0, rect.center().y - 13.0), vec2(184.0, 26.0));
+    ui_state.preset_btn = Some(preset_rect);
+    let preset_resp = ui.interact(preset_rect, ui.scope_id().with("preset"), Sense::click());
+    if preset_resp.clicked() {
+        ui_state.preset_open = !ui_state.preset_open;
     }
+    if preset_resp.hovered() {
+        *hover = Some(HoverInfo {
+            section: "PRESET",
+            label: "Preset",
+            value: ui_state
+                .preset
+                .map(|i| PRESETS[i].name.to_owned())
+                .unwrap_or_else(|| "—".to_owned()),
+            help: "Load a factory preset. Every parameter snaps to it; the flow map is on the help bar.",
+            accent: pal.master,
+        });
+    }
+    let open = ui_state.preset_open;
+    let preset_label = match ui_state.preset {
+        Some(i) => format!("{} · {}", PRESETS[i].category, PRESETS[i].name),
+        None => "Preset".to_owned(),
+    };
+    painter.rect_filled(preset_rect, CornerRadius::same(6), pal.well_bg);
+    painter.rect_stroke(
+        preset_rect,
+        CornerRadius::same(6),
+        stroke(
+            1.0,
+            if open || preset_resp.hovered() {
+                pal.master
+            } else {
+                pal.well_border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        pos2(preset_rect.left() + 10.0, preset_rect.center().y),
+        Align2::LEFT_CENTER,
+        preset_label,
+        FontId::proportional(11.0),
+        pal.text_1,
+    );
+    painter.text(
+        pos2(preset_rect.right() - 12.0, preset_rect.center().y),
+        Align2::RIGHT_CENTER,
+        "▾",
+        FontId::proportional(11.0),
+        if open { pal.master } else { pal.text_2 },
+    );
 
     // One small cycling button: mood is set once, it does not need prime space
     let idx = Mood::ALL.iter().position(|&(m, _)| m == ui_state.mood).unwrap_or(0);
@@ -2100,6 +2149,137 @@ fn draw_help_bar(painter: &Painter, rect: Rect, pal: &Palette, hover: Option<&Ho
             FontId::proportional(11.0),
             pal.text_2,
         );
+    }
+
+    // The signal-flow map lives here; the top bar hosts the preset dropdown. Drawn last and
+    // right-aligned, so a hovered help text on the left never collides with it.
+    let flow = ["OSC", "FILTER", "AMP", "CHORUS", "OUT"];
+    let mut fx = rect.right() - 12.0;
+    for (idx, &name) in flow.iter().enumerate().rev() {
+        let r = painter.text(
+            pos2(fx, rect.center().y),
+            Align2::RIGHT_CENTER,
+            name,
+            FontId::proportional(11.0),
+            pal.text_dim,
+        );
+        fx = r.left() - 6.0;
+        if idx > 0 {
+            let a = painter.text(
+                pos2(fx, rect.center().y),
+                Align2::RIGHT_CENTER,
+                "›",
+                FontId::proportional(12.0),
+                pal.text_dim,
+            );
+            fx = a.left() - 6.0;
+        }
+    }
+}
+
+/// Popup list of factory presets, opened by the dropdown in the top bar. Drawn last so it sits
+/// on top of the sections it overlaps.
+fn draw_preset_menu(
+    ui: &mut Ui,
+    full: Rect,
+    ui_state: &mut EditorUiState,
+    params: &VaPirusParams,
+    setter: &ParamSetter,
+    pal: &Palette,
+) {
+    let row_h = 17.0;
+    let header_h = 15.0;
+    let pad = 7.0;
+    let menu_w = 190.0;
+    let mut header_count = 0usize;
+    let mut prev_cat: Option<&str> = None;
+    for p in PRESETS {
+        if prev_cat != Some(p.category) {
+            header_count += 1;
+            prev_cat = Some(p.category);
+        }
+    }
+    let menu_h = header_count as f32 * header_h + PRESETS.len() as f32 * row_h + pad * 2.0;
+    let menu_rect = Rect::from_min_size(
+        pos2(
+            ui_state.preset_btn.map(|b| b.left()).unwrap_or(menu_w * -0.5 + full.center().x),
+            (ui_state
+                .preset_btn
+                .map(|b| b.bottom() + 4.0)
+                .unwrap_or(full.top()))
+            .min(full.bottom() - menu_h - 8.0),
+        ),
+        vec2(menu_w, menu_h),
+    );
+
+    if ui_state.preset_open {
+        let clicked = ui.input(|i| i.pointer.any_click());
+        if clicked {
+            let outside = ui
+                .input(|i| i.pointer.interact_pos())
+                .map(|p| {
+                    !menu_rect.contains(p)
+                        && !ui_state.preset_btn.map(|b| b.contains(p)).unwrap_or(false)
+                })
+                .unwrap_or(true);
+            if outside {
+                ui_state.preset_open = false;
+            }
+        }
+    }
+    if !ui_state.preset_open {
+        return;
+    }
+
+    let painter = ui.painter();
+    painter.rect_filled(menu_rect, CornerRadius::same(8), pal.card_bg);
+    painter.rect_stroke(
+        menu_rect,
+        CornerRadius::same(8),
+        stroke(1.0, pal.card_border),
+        StrokeKind::Inside,
+    );
+
+    let mut y = menu_rect.top() + pad;
+    let mut category_shown = "";
+    for (idx, preset) in PRESETS.iter().enumerate() {
+        if category_shown != preset.category {
+            category_shown = preset.category;
+            painter.text(
+                pos2(menu_rect.left() + 10.0, y + header_h * 0.5),
+                Align2::LEFT_CENTER,
+                category_shown.to_uppercase(),
+                FontId::proportional(10.0),
+                pal.master,
+            );
+            y += header_h;
+        }
+        let row_rect = Rect::from_min_max(
+            pos2(menu_rect.left() + 3.0, y),
+            pos2(menu_rect.right() - 3.0, y + row_h),
+        );
+        let selected = ui_state.preset == Some(idx);
+        let resp = ui.interact(row_rect, ui.scope_id().with(("preset_row", idx)), Sense::click());
+        if resp.clicked() {
+            preset.apply(params, setter);
+            ui_state.preset = Some(idx);
+            ui_state.preset_open = false;
+        }
+        if resp.hovered() || selected {
+            painter.rect_filled(
+                row_rect,
+                CornerRadius::same(4),
+                with_alpha(pal.master, if selected { 40 } else { 22 }),
+            );
+        }
+        painter.text(
+            pos2(menu_rect.left() + 10.0, row_rect.center().y),
+            Align2::LEFT_CENTER,
+            preset.name,
+            FontId::proportional(11.0),
+            if selected { pal.text_1 } else { pal.text_2 },
+        );
+        y += row_h;
     }
 }
 

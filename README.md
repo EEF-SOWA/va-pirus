@@ -24,4 +24,4 @@ pluginval (strictness 10): SUCCESS. clap-validator: 36 passed, 0 failed, 8 skipp
 - Osc2 can be a second supersaw (shares detune/mix/spread). Bass Comp (default 50%) adds back the bass the ladder loses at high resonance. 16 voices of dual supersaw: 6.1% of one core on an M1 Pro (`cargo test --release bench -- --nocapture --test-threads=1`).
 - Oscillators use a 4-point B-spline BLEP at 2x: aliases stay under -75 dB below 20 kHz up to a 5 kHz fundamental (test `blep4_oscillators_keep_aliases_under_75_db`). The ladders of all voices run interleaved per sample, since one ladder alone is bound by its feedback latency.
 - Known: typing a value into Live's Hz param box (e.g. `1234`) is rejected; dragging and automation work.
-- M5 done: 5 patches in `docs/patches.md`. Next: M4 editor, see `docs/gui-roadmap.md`.
+- M5 done: 5 patches in `docs/patches.md`. Factory presets: Trance category (those 5) + Init/Default, loaded from the Preset dropdown in the editor's top bar. Next: M4 editor, see `docs/gui-roadmap.md`.

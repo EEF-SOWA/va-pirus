@@ -2,6 +2,8 @@
 
 Tuned in Live 12 at 138 BPM. Params not listed stay at their defaults. To keep one as a preset, use the save button on the device header in Live.
 
+These five are also factory presets now: the Trance category in the editor's Preset dropdown (src/presets.rs). The dropdown resets every parameter to its default before applying the listed values, so it always produces the patch as tuned here.
+
 | Patch | Values |
 |---|---|
 | **Lead** | Osc1 Supersaw 80%, Detune 50%, Mix 65%, Spread 90%; Osc2 Supersaw +12 st, Fine 0, Level 40%; Cutoff 6 kHz, Reso 15%, Filter Env +1.5 oct; Flt ADSR 1 ms / 600 ms / 40% / 400 ms; Amp ADSR 5 ms / 300 ms / 100% / 450 ms; Drift 30%; Gain -15 dB |

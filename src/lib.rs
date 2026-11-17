@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 mod dsp;
+pub mod presets;
 mod editor;
 use dsp::*;
 

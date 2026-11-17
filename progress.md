@@ -21,8 +21,9 @@ parameter existed, so Live keeps its old 43-parameter map and hides Chorus. A fr
 instance exposes all 44. Refresh the device (delete and re-add, or re-save the parameter
 configuration) to see Chorus in that set.
 | W1 | Juno-style chorus, modes I/II, default Off | Unit tests + offline renders. Not yet switched on in Live |
+| Presets | `src/presets.rs`: Trance category = the 5 M5 patches, Init = defaults; Preset dropdown in the top bar (flow map moved to the help bar), popup menu, reset-then-apply via param_map gestures | 28 tests pass (preset ids/ranges, unique names); clippy clean. Not yet opened in Live |
 
-Tests: 23 pass (`cargo test --release --lib`). clap-validator: 36 pass, 0 fail (nice-plug 0.4.2; was 32/4 on nih-plug).
+Tests: 28 pass (`cargo test --release --lib`). clap-validator: 36 pass, 0 fail (nice-plug 0.4.2; was 32/4 on nih-plug).
 
 ## Open
 - **W3 (uncommitted, in working tree)**: osc2 gets its own drift offset (`osc2_drift_ratio` in `src/lib.rs`). Waiting for the user to compare `target/ab/w3/*_old_off.wav` vs `*_new_off.wav`. Commit if liked, `git checkout src/lib.rs` if not.
