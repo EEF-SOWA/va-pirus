@@ -1,0 +1,47 @@
+# VA Pirus GUI roadmap (M4)
+
+Status 2026-11-17: the editor is nih_plug_egui's generic slider list (`src/lib.rs`, `editor()`). The DSP has 43 params and is feature-complete through M3.5. This replaces the slider list with a one-screen panel.
+
+## Constraints
+- Stack: `nih_plug_egui` at the pinned nih-plug rev (egui 0.31.1, egui-baseview 0.5). No new GUI crate.
+- One fixed-size window. Scaling (100/125/150%) instead of free resize, because Live's VST3 resize handling is the riskiest host path.
+- Every control goes through `ParamSetter` with `begin_set_parameter`/`end_set_parameter`, so Live records automation from drags.
+- No preset browser, mod matrix or FX UI (excluded scope; host presets cover patches).
+- Don't change param `#[id]`s. Display names may change.
+
+## What to reuse
+`~/dev/multi-fx-rack/src/lib.rs`:
+- `knob()` (around line 1665): drag on unsnapped normalized value with begin/end gesture, double-click to reset with a manual click timer (baseview doesn't always report double clicks), hover tooltip.
+- `drag_normalized()`, `value_display()`, label fitting.
+- The rack's GBA pixel theme stays there. VA Pirus gets its own colors and font. Port the interaction code, not the look.
+
+## Layout (all 43 params)
+```
++-- OSC ------------------------------------------+-- FILTER ------------------------------+
+| Osc1 [SS|Saw|Pls] Lvl  Detune Mix Spread         | Cutoff(big) Reso  Bass Comp  [24|12]   |
+| Osc2 [Saw|Pls|SS] Lvl  Semi Fine   PW Sub Noise  | HPF  Drive  Key  Env  Vel>Cut          |
++-- FILTER ENV ----+-- AMP ENV ---------+-- LFO ----------------------+-- PLAY ------------+
+| A  D  S  R       | A  D  S  R  Vel    | [Sin|Tri|Saw|Sq] [sync]     | [Poly|Mono] Glide  |
+| (curve)          | (curve)            | Rate Pitch Cut PWM Amp      | Bend Wheel Drift   |
+|                  |                    | (shape preview)             | Gain  (meter)      |
++------------------+--------------------+-----------------------------+--------------------+
+```
+Section counts: OSC 12, FILTER 9, FILTER ENV 4, AMP ENV 5, LFO 7, PLAY 6 = 43. Target size about 960x520 at 100%.
+
+## Milestones
+
+| | Work | Done when |
+|---|---|---|
+| **G1 Widgets** | `src/editor.rs`: port the knob; add a segmented enum selector and a section frame. Shift-drag for fine steps. Big knob variant for Cutoff. | Knob and selector drive a param in the standalone/Live, gestures record automation in Live, double-click resets. |
+| **G2 Layout** | The panel above with all 43 params; theme tokens in one place; Rate greys out when Sync is on. | Test: every id in `params.param_map()` (except `editor-state`) appears in the layout's id list, so a new param can't be left off the panel. |
+| **G3 Feedback** | ADSR curves and LFO shape preview drawn from param values (no audio-thread data). Output peak meter via one `Arc<AtomicF32>` written once per block. | Curves follow knob moves; meter falls to zero after release; `assert_process_allocs` still silent. |
+| **G4 Scale** | 100/125/150% selector stored in the persisted editor state. | Reopening the editor keeps the scale; text stays sharp on Retina. |
+| **G5 Host pass** | Live 12 VST3 checks. | Open/close the editor 20x without a crash; host automation moves the knobs; editor idle CPU stays near zero (repaint only on input or param change, plus the meter at ~30 fps). |
+
+G1 → G2 are the minimum to retire the slider list. G3 and G4 can ship separately.
+
+## Risks
+- **Continuous repaint**: egui-baseview can redraw every frame. Check idle CPU in G1, before the meter (G3) adds a reason to repaint.
+- **Double click** is unreliable in baseview hosts. Keep multi-fx-rack's manual click timer.
+- **Typed values**: Live rejects typing `1234` into a Hz param (the `s2v_f32_hz_then_khz` parser). If the GUI gets text entry, parse plain numbers there or fix the formatter, and check Live's own box afterwards.
+- **Old editor state**: Live sets saved now hold the generic UI's 420x640 `editor-state`. Changing the size must not open a clipped window. Test by opening a set saved before G2.
