@@ -11,9 +11,9 @@ license = "ISC"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-# Same rev as multi-fx-rack so the git checkout is shared
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", features = ["assert_process_allocs"] }
-nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+nice-plug = { version = "0.4.2", features = ["assert_process_allocs"] }
+nice-plug-egui = "0.6.0"
+egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
 
 [profile.release]
 lto = "thin"

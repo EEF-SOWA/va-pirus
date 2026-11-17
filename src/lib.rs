@@ -1,5 +1,7 @@
-use nih_plug::prelude::*;
-use nih_plug_egui::EguiState;
+use nice_plug::midi::{Channel, Key, VoiceID};
+use nice_plug::prelude::*;
+use nice_plug::editor::dpi::LogicalSize;
+use nice_plug_egui::{EguiEditor, EguiEditorState, RepaintNotifier};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -83,8 +85,6 @@ pub enum VoiceMode {
 /// IDs are stable: renaming one breaks saved projects.
 #[derive(Params)]
 pub struct VaPirusParams {
-    #[persist = "editor-state"]
-    editor_state: Arc<EguiState>,
 
     #[id = "o1_wave"]
     osc1_wave: EnumParam<Osc1Wave>,
@@ -254,7 +254,6 @@ fn hz_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 impl Default for VaPirusParams {
     fn default() -> Self {
         Self {
-            editor_state: EguiState::from_size(editor::PANEL_W, editor::PANEL_H),
 
             osc1_wave: EnumParam::new("Osc1 Wave", Osc1Wave::Supersaw),
             osc1_level: unit_param("Osc1 Level", 0.8),
@@ -387,6 +386,8 @@ pub struct VaPirus {
     bend: f32,
     mod_wheel: f32,
     peak: Arc<[AtomicU32; 2]>,
+    repaint: RepaintNotifier,
+    editor_state: Arc<EguiEditorState>,
     /// Filter input per lane (voice slot * 2 + channel) at the oversampled rate, then its output.
     lane_x: [[f32; MAX_BLOCK_SIZE * OS]; VOICE_SLOTS * 2],
     /// Per voice slot at the base rate: ladder coefficient and amp gain.
@@ -415,6 +416,8 @@ impl Default for VaPirus {
             bend: 0.0,
             mod_wheel: 0.0,
             peak: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
+            repaint: RepaintNotifier::new(),
+            editor_state: EguiEditorState::from_size(LogicalSize::new(editor::PANEL_W as f32, editor::PANEL_H as f32), 1.0),
             lane_x: [[0.0; MAX_BLOCK_SIZE * OS]; VOICE_SLOTS * 2],
             lane_gg: [[0.0; MAX_BLOCK_SIZE]; VOICE_SLOTS],
             lane_amp: [[0.0; MAX_BLOCK_SIZE]; VOICE_SLOTS],
@@ -442,6 +445,7 @@ impl Plugin for VaPirus {
 
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
 
+    type Editor = EguiEditor<editor::VaEditor>;
     type SysExMessage = ();
     type BackgroundTask = ();
 
@@ -449,23 +453,22 @@ impl Plugin for VaPirus {
         self.params.clone()
     }
 
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        // Old sets saved the generic slider UI's 420x640 size; ignore undersized persisted state
-        // so the panel never opens clipped.
-        let (w, h) = self.params.editor_state.size();
-        let state = if w < editor::PANEL_W || h < editor::PANEL_H {
-            EguiState::from_size(editor::PANEL_W, editor::PANEL_H)
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        // Old sets saved a smaller size; ignore undersized persisted state so the panel never opens clipped.
+        let size = self.editor_state.logical_size();
+        let state = if size.width < editor::PANEL_W as f32 || size.height < editor::PANEL_H as f32 {
+            EguiEditorState::from_size(LogicalSize::new(editor::PANEL_W as f32, editor::PANEL_H as f32), 1.0)
         } else {
-            self.params.editor_state.clone()
+            self.editor_state.clone()
         };
-        editor::create(self.params.clone(), state, self.peak.clone())
+        editor::create(self.params.clone(), state, self.peak.clone(), self.repaint.clone())
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        _context: &mut impl InitContext<Self>,
+        _context: &mut impl ActivateContext<Self>,
     ) -> bool {
         self.sample_rate = buffer_config.sample_rate;
         true
@@ -519,32 +522,45 @@ impl Plugin for VaPirus {
                                 timing,
                                 voice_id,
                                 channel,
-                                note,
+                                key,
                                 velocity,
                             } => {
-                                if let Some((voice_id, channel, note)) =
-                                    self.note_on(voice_id, channel, note, velocity)
-                                {
-                                    context.send_event(NoteEvent::VoiceTerminated {
+                                if let Some((voice_id, channel, note)) = self.note_on(
+                                    voice_id.id(),
+                                    channel.number().unwrap_or(0),
+                                    key.number().unwrap_or(0),
+                                    velocity,
+                                ) {
+                                    let _ = context.try_send_event(NoteEvent::VoiceTerminated {
                                         timing,
-                                        voice_id: Some(voice_id),
-                                        channel,
-                                        note,
+                                        voice_id: VoiceID::ID(voice_id),
+                                        channel: Channel::Number(channel),
+                                        key: Key::Number(note),
                                     });
                                 }
                             }
                             NoteEvent::NoteOff {
                                 voice_id,
                                 channel,
-                                note,
+                                key,
                                 ..
-                            } => self.note_off(voice_id, channel, note),
+                            } => self.note_off(
+                                voice_id.id(),
+                                channel.number().unwrap_or(0),
+                                key.number().unwrap_or(0),
+                            ),
                             NoteEvent::Choke {
                                 timing,
                                 voice_id,
                                 channel,
-                                note,
-                            } => self.choke(context, timing, voice_id, channel, note),
+                                key,
+                            } => self.choke(
+                                context,
+                                timing,
+                                voice_id.id(),
+                                channel.number().unwrap_or(0),
+                                key.number().unwrap_or(0),
+                            ),
                             NoteEvent::MidiCC { cc: 1, value, .. } => self.mod_wheel = value,
                             NoteEvent::MidiCC { cc: 64, value, .. } => {
                                 self.set_sustain(value >= 0.5)
@@ -570,11 +586,11 @@ impl Plugin for VaPirus {
             for voice in self.voices.iter_mut() {
                 if let Some(v) = voice {
                     if v.amp_env.is_off() {
-                        context.send_event(NoteEvent::VoiceTerminated {
+                        let _ = context.try_send_event(NoteEvent::VoiceTerminated {
                             timing: (block_end - 1) as u32,
-                            voice_id: Some(v.voice_id),
-                            channel: v.channel,
-                            note: v.note,
+                            voice_id: VoiceID::ID(v.voice_id),
+                            channel: Channel::Number(v.channel),
+                            key: Key::Number(v.note),
                         });
                         *voice = None;
                     }
@@ -887,7 +903,9 @@ impl VaPirus {
             }
             let y = self.chorus.process(y, &chorus_c);
             for c in 0..2 {
+                // Filter tails can decay into the subnormal range; flush them before the host sees them
                 let s = y[c] * gain[i] * gate[i];
+                let s = if s.abs() < 1e-30 { 0.0 } else { s };
                 output[c][start + i] = s;
                 blk_peak[c] = blk_peak[c].max(s.abs());
             }
@@ -1066,11 +1084,11 @@ impl VaPirus {
         for voice in self.voices.iter_mut() {
             if let Some(v) = voice {
                 if voice_id == Some(v.voice_id) || (channel == v.channel && note == v.note) {
-                    context.send_event(NoteEvent::VoiceTerminated {
+                    let _ = context.try_send_event(NoteEvent::VoiceTerminated {
                         timing,
-                        voice_id: Some(v.voice_id),
-                        channel: v.channel,
-                        note: v.note,
+                        voice_id: VoiceID::ID(v.voice_id),
+                        channel: Channel::Number(v.channel),
+                        key: Key::Number(v.note),
                     });
                     *voice = None;
                 }
@@ -1118,8 +1136,8 @@ impl Vst3Plugin for VaPirus {
     ];
 }
 
-nih_export_clap!(VaPirus);
-nih_export_vst3!(VaPirus);
+nice_export_clap!(VaPirus);
+nice_export_vst3!(VaPirus);
 
 #[cfg(test)]
 mod tests {

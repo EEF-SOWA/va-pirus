@@ -2,12 +2,17 @@ use std::f32::consts::PI;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use nih_plug::prelude::*;
-use nih_plug_egui::egui::{
+use nice_plug::prelude::*;
+use egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Response,
-    Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, WidgetType,
+    Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, Role,
 };
-use nih_plug_egui::{create_egui_editor, EguiState};
+use nice_plug::context::gui::GuiContext;
+use nice_plug_egui::baseview::HandlerError;
+use nice_plug_egui::{
+    create_egui_editor, EguiEditor, EguiEditorState, EguiNiceSettings, Frame, NiceEguiApp,
+    RepaintNotifier,
+};
 
 use crate::{ChorusMode, LfoShape, LfoSync, Osc1Wave, Osc2Wave, Slope, VaPirusParams, VoiceMode};
 
@@ -192,91 +197,121 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Owns the parameter handle, meter input and UI state for one open editor window.
+pub struct VaEditor {
+    params: Arc<VaPirusParams>,
+    peak: Arc<[AtomicU32; 2]>,
+    ui_state: EditorUiState,
+    gui_ctx: Option<GuiContext>,
+}
+
 pub fn create(
     params: Arc<VaPirusParams>,
-    state: Arc<EguiState>,
+    state: Arc<EguiEditorState>,
     peak: Arc<[AtomicU32; 2]>,
-) -> Option<Box<dyn Editor>> {
+    repaint: RepaintNotifier,
+) -> Option<EguiEditor<VaEditor>> {
     create_egui_editor(
         state,
-        EditorUiState::default(),
-        |egui_ctx, _| {
-            let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = Color32::from_rgb(8, 10, 24);
-            egui_ctx.set_visuals(visuals);
-            install_fonts(egui_ctx);
-        },
-        move |egui_ctx, setter, ui_state| {
-            let now = egui_ctx.input(|i| i.time);
-            let dt = if ui_state.last_time > 0.0 {
-                (now - ui_state.last_time).clamp(0.0, 0.1) as f32
-            } else {
-                1.0 / 60.0
-            };
-            ui_state.last_time = now;
-
-            // Read and clear block peaks lock-free, then decay smoothly
-            let raw_l = f32::from_bits(peak[0].swap(0, Ordering::Relaxed)).clamp(0.0, 4.0);
-            let raw_r = f32::from_bits(peak[1].swap(0, Ordering::Relaxed)).clamp(0.0, 4.0);
-            let fall = (-dt * 7.5).exp();
-            let hold_fall = (-dt * 1.4).exp();
-            ui_state.peak_l = raw_l.max(ui_state.peak_l * fall);
-            ui_state.peak_r = raw_r.max(ui_state.peak_r * fall);
-            ui_state.hold_l = raw_l.max(ui_state.hold_l * hold_fall);
-            ui_state.hold_r = raw_r.max(ui_state.hold_r * hold_fall);
-
-            let pal = palette(ui_state.mood);
-            let mut hover: Option<HoverInfo> = None;
-
-            egui::CentralPanel::default()
-                .frame(egui::Frame::default().fill(pal.sky_top).inner_margin(0.0))
-                .show(egui_ctx, |ui| {
-                    let full = ui.max_rect();
-                    let painter = ui.painter();
-                    paint_sky_backdrop(painter, full, &pal);
-
-                    let pad = 10.0;
-                    let gap = 8.0;
-                    let content_w = full.width() - pad * 2.0;
-
-                    let top_rect = Rect::from_min_size(full.min + vec2(pad, pad), vec2(content_w, 56.0));
-                    draw_top_bar(ui, top_rect, &params, setter, &pal, ui_state, &mut hover);
-
-                    let r1_y = top_rect.bottom() + gap;
-                    let r1_h = 248.0;
-                    let osc_w = 556.0;
-                    let flt_w = content_w - osc_w - gap;
-                    let osc_rect = Rect::from_min_size(pos2(full.left() + pad, r1_y), vec2(osc_w, r1_h));
-                    let flt_rect = Rect::from_min_size(pos2(osc_rect.right() + gap, r1_y), vec2(flt_w, r1_h));
-
-                    draw_osc_section(ui, osc_rect, &params, setter, &pal, &mut hover);
-                    draw_filter_section(ui, flt_rect, &params, setter, &pal, &mut hover);
-
-                    let r2_y = r1_y + r1_h + gap;
-                    let r2_h = 236.0;
-                    let fenv_w = 232.0;
-                    let aenv_w = 276.0;
-                    let lfo_w = 300.0;
-                    let play_w = content_w - fenv_w - aenv_w - lfo_w - gap * 3.0;
-
-                    let fenv_rect = Rect::from_min_size(pos2(full.left() + pad, r2_y), vec2(fenv_w, r2_h));
-                    let aenv_rect = Rect::from_min_size(pos2(fenv_rect.right() + gap, r2_y), vec2(aenv_w, r2_h));
-                    let lfo_rect = Rect::from_min_size(pos2(aenv_rect.right() + gap, r2_y), vec2(lfo_w, r2_h));
-                    let play_rect = Rect::from_min_size(pos2(lfo_rect.right() + gap, r2_y), vec2(play_w, r2_h));
-
-                    draw_filter_env_section(ui, fenv_rect, &params, setter, &pal, &mut hover);
-                    draw_amp_env_section(ui, aenv_rect, &params, setter, &pal, &mut hover);
-                    draw_lfo_section(ui, lfo_rect, &params, setter, &pal, &mut hover);
-                    draw_play_section(ui, play_rect, &params, setter, &pal, &mut hover);
-
-                    let help_rect = Rect::from_min_size(
-                        pos2(full.left() + pad, r2_y + r2_h + 6.0),
-                        vec2(content_w, 30.0),
-                    );
-                    draw_help_bar(ui.painter(), help_rect, &pal, hover.as_ref());
-                });
-        },
+        repaint,
+        EguiNiceSettings::new(),
+        VaEditor { params, peak, ui_state: EditorUiState::default(), gui_ctx: None },
     )
+}
+
+impl NiceEguiApp for VaEditor {
+    fn build(&mut self, egui_ctx: egui::Context, gui_ctx: GuiContext, _frame: &mut Frame) -> Result<(), HandlerError> {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(8, 10, 24);
+        egui_ctx.set_visuals(visuals);
+        install_fonts(&egui_ctx);
+        self.gui_ctx = Some(gui_ctx);
+        Ok(())
+    }
+
+    fn editor_closed(&mut self) {
+        self.gui_ctx = None;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+        let Some(gui_ctx) = self.gui_ctx.as_ref() else {
+            return;
+        };
+        let setter = gui_ctx.param_setter();
+        // Meters decay between blocks, so the open window keeps repainting
+        ui.ctx().request_repaint();
+        let params = self.params.clone();
+        let peak = self.peak.clone();
+        let ui_state = &mut self.ui_state;
+        let now = ui.input(|i| i.time);
+        let dt = if ui_state.last_time > 0.0 {
+            (now - ui_state.last_time).clamp(0.0, 0.1) as f32
+        } else {
+            1.0 / 60.0
+        };
+        ui_state.last_time = now;
+
+        // Read and clear block peaks lock-free, then decay smoothly
+        let raw_l = f32::from_bits(peak[0].swap(0, Ordering::Relaxed)).clamp(0.0, 4.0);
+        let raw_r = f32::from_bits(peak[1].swap(0, Ordering::Relaxed)).clamp(0.0, 4.0);
+        let fall = (-dt * 7.5).exp();
+        let hold_fall = (-dt * 1.4).exp();
+        ui_state.peak_l = raw_l.max(ui_state.peak_l * fall);
+        ui_state.peak_r = raw_r.max(ui_state.peak_r * fall);
+        ui_state.hold_l = raw_l.max(ui_state.hold_l * hold_fall);
+        ui_state.hold_r = raw_r.max(ui_state.hold_r * hold_fall);
+
+        let pal = palette(ui_state.mood);
+        let mut hover: Option<HoverInfo> = None;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(pal.sky_top).inner_margin(0.0))
+            .show(ui, |ui| {
+                let full = ui.max_rect();
+                let painter = ui.painter();
+                paint_sky_backdrop(painter, full, &pal);
+
+                let pad = 10.0;
+                let gap = 8.0;
+                let content_w = full.width() - pad * 2.0;
+
+                let top_rect = Rect::from_min_size(full.min + vec2(pad, pad), vec2(content_w, 56.0));
+                draw_top_bar(ui, top_rect, &params, &setter, &pal, ui_state, &mut hover);
+
+                let r1_y = top_rect.bottom() + gap;
+                let r1_h = 248.0;
+                let osc_w = 556.0;
+                let flt_w = content_w - osc_w - gap;
+                let osc_rect = Rect::from_min_size(pos2(full.left() + pad, r1_y), vec2(osc_w, r1_h));
+                let flt_rect = Rect::from_min_size(pos2(osc_rect.right() + gap, r1_y), vec2(flt_w, r1_h));
+
+                draw_osc_section(ui, osc_rect, &params, &setter, &pal, &mut hover);
+                draw_filter_section(ui, flt_rect, &params, &setter, &pal, &mut hover);
+
+                let r2_y = r1_y + r1_h + gap;
+                let r2_h = 236.0;
+                let fenv_w = 232.0;
+                let aenv_w = 276.0;
+                let lfo_w = 300.0;
+                let play_w = content_w - fenv_w - aenv_w - lfo_w - gap * 3.0;
+
+                let fenv_rect = Rect::from_min_size(pos2(full.left() + pad, r2_y), vec2(fenv_w, r2_h));
+                let aenv_rect = Rect::from_min_size(pos2(fenv_rect.right() + gap, r2_y), vec2(aenv_w, r2_h));
+                let lfo_rect = Rect::from_min_size(pos2(aenv_rect.right() + gap, r2_y), vec2(lfo_w, r2_h));
+                let play_rect = Rect::from_min_size(pos2(lfo_rect.right() + gap, r2_y), vec2(play_w, r2_h));
+
+                draw_filter_env_section(ui, fenv_rect, &params, &setter, &pal, &mut hover);
+                draw_amp_env_section(ui, aenv_rect, &params, &setter, &pal, &mut hover);
+                draw_lfo_section(ui, lfo_rect, &params, &setter, &pal, &mut hover);
+                draw_play_section(ui, play_rect, &params, &setter, &pal, &mut hover);
+
+                let help_rect = Rect::from_min_size(
+                    pos2(full.left() + pad, r2_y + r2_h + 6.0),
+                    vec2(content_w, 30.0),
+                );
+                draw_help_bar(ui.painter(), help_rect, &pal, hover.as_ref());
+            });
+    }
 }
 
 fn with_alpha(c: Color32, a: u8) -> Color32 {
@@ -514,13 +549,13 @@ fn draw_knob<P: Param>(
     let hit_rect = Rect::from_center_size(dial_center, dial_size);
     let response = child.interact(
         if spec.compact_horizontal { rect } else { hit_rect },
-        child.id().with("knob"),
+        child.scope_id().with("knob"),
         Sense::click_and_drag(),
     );
     let val_str = param.to_string();
     let shown_val = spec.value_override.unwrap_or(&val_str);
     response.widget_info(|| {
-        WidgetInfo::labeled(WidgetType::Slider, spec.enabled, format!("{} {}", spec.label, shown_val))
+        WidgetInfo::labeled(Role::Slider, spec.enabled, format!("{} {}", spec.label, shown_val))
     });
 
     handle_param_drag(&mut child, &response, param, setter, None);
@@ -661,10 +696,10 @@ fn draw_vslider<P: Param>(
         pos2(rect.left() + 2.0, track_top - 4.0),
         pos2(rect.right() - 2.0, track_bot + 4.0),
     );
-    let response = child.interact(hit_rect, child.id().with("vslider"), Sense::click_and_drag());
+    let response = child.interact(hit_rect, child.scope_id().with("vslider"), Sense::click_and_drag());
     let val_str = param.to_string();
     response.widget_info(|| {
-        WidgetInfo::labeled(WidgetType::Slider, true, format!("{label} {val_str}"))
+        WidgetInfo::labeled(Role::Slider, true, format!("{label} {val_str}"))
     });
 
     handle_param_drag(&mut child, &response, param, setter, Some(track_h));
@@ -759,10 +794,10 @@ fn draw_segmented<T: Enum + PartialEq + Copy + 'static>(
             ),
             vec2(cell_w, cell_h),
         );
-        let resp = child.interact(btn, child.id().with(idx), Sense::click());
+        let resp = child.interact(btn, child.scope_id().with(idx), Sense::click());
         let selected = cur == val;
         resp.widget_info(|| {
-            WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, format!("{label} {opt_lbl}"))
+            WidgetInfo::selected(Role::RadioButton, true, selected, format!("{label} {opt_lbl}"))
         });
         if resp.clicked() && !selected {
             setter.begin_set_parameter(param);
@@ -855,7 +890,7 @@ fn draw_top_bar(
     let idx = Mood::ALL.iter().position(|&(m, _)| m == ui_state.mood).unwrap_or(0);
     let name = Mood::ALL[idx].1;
     let mood_rect = Rect::from_min_size(pos2(rect.left() + 548.0, rect.center().y - 12.0), vec2(84.0, 24.0));
-    let resp = ui.interact(mood_rect, ui.id().with("mood"), Sense::click());
+    let resp = ui.interact(mood_rect, ui.scope_id().with("mood"), Sense::click());
     if resp.clicked() {
         ui_state.mood = Mood::ALL[(idx + 1) % Mood::ALL.len()].0;
     }

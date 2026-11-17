@@ -14,7 +14,7 @@ Updated 2026-11-17. Repo: github.com/eefsowa-source/va-pirus (private), last com
 | Quality | Aliases -52..-62 dB -> -79..-86 dB (osc alone, 1-5 kHz fundamentals); cutoff interpolated per sample; levels, drive and PW ramp per block | Probe + `blep4_oscillators_keep_aliases_under_75_db`; A/B band deltas <= 0.64 dB (`target/ab/commercial`) |
 | W1 | Juno-style chorus, modes I/II, default Off | Unit tests + offline renders. Not yet switched on in Live |
 
-Tests: 17 pass (`cargo test --release --lib`). clap-validator: 32 pass, 4 known nih-plug state failures.
+Tests: 23 pass (`cargo test --release --lib`). clap-validator: 36 pass, 0 fail (nice-plug 0.4.2; was 32/4 on nih-plug).
 
 ## Open
 - **W3 (uncommitted, in working tree)**: osc2 gets its own drift offset (`osc2_drift_ratio` in `src/lib.rs`). Waiting for the user to compare `target/ab/w3/*_old_off.wav` vs `*_new_off.wav`. Commit if liked, `git checkout src/lib.rs` if not.

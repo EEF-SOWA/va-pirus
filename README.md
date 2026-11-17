@@ -1,6 +1,6 @@
 # VA Pirus
 
-Polyphonic virtual analog synth for trance/euphoric leads, pads and plucks. nih-plug (VST3 + CLAP), pinned to the same rev as multi-fx-rack.
+Polyphonic virtual analog synth for trance/euphoric leads, pads and plucks. nice-plug 0.4.2 (VST3 + CLAP), with nice-plug-egui 0.6 for the editor.
 
 Voice: supersaw (7 saws) / saw / pulse + osc2 + sub + noise -> 6 dB HPF -> TPT ladder (12/24 dB, tanh) -> amp ADSR, stereo per voice, everything at 2x and decimated once on the bus.
 
@@ -12,7 +12,7 @@ rm -rf ~/Library/Audio/Plug-Ins/VST3/"VA Pirus.vst3" && cp -R "target/bundled/VA
 clap-validator validate --only-failed "target/bundled/VA Pirus.clap"
 ```
 
-clap-validator: 32 passed, 4 failed. The failures (`state-invalid-random`, `state-reproducibility-*`) also fail on nih-plug's own examples at this rev.
+clap-validator: 36 passed, 0 failed, 8 skipped (nice-plug fixed the four state tests that failed under nih-plug).
 
 ## Status
 - M1-M3 DSP written and unit-tested: oscillators, ladder, envelopes, LFO, poly/mono-legato, glide, drift. Generic slider UI.

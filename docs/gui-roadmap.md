@@ -3,7 +3,7 @@
 Status 2026-11-17: the editor is nih_plug_egui's generic slider list (`src/lib.rs`, `editor()`). The DSP has 43 params and is feature-complete through M3.5. This replaces the slider list with a one-screen panel.
 
 ## Constraints
-- Stack: `nih_plug_egui` at the pinned nih-plug rev (egui 0.31.1, egui-baseview 0.5). No new GUI crate.
+- Stack: `nice_plug_egui` 0.6 (egui 0.37, egui-baseview 0.9) on nice-plug 0.4.2. No new GUI crate.
 - One fixed-size window. Scaling (100/125/150%) instead of free resize, because Live's VST3 resize handling is the riskiest host path.
 - Every control goes through `ParamSetter` with `begin_set_parameter`/`end_set_parameter`, so Live records automation from drags.
 - No preset browser, mod matrix or FX UI (excluded scope; host presets cover patches).
