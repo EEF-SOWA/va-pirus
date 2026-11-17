@@ -9,6 +9,10 @@ mod ab_render {
         s.params.cutoff.smoothed.reset(cutoff);
         s.params.resonance.smoothed.reset(res);
         s.params.gain.smoothed.reset(0.25);
+        s.params.ss_detune.smoothed.reset(0.45);
+        s.params.ss_mix.smoothed.reset(0.6);
+        s.params.ss_spread.smoothed.reset(0.8);
+        s.params.hpf.smoothed.reset(20.0);
         let n = MAX_BLOCK_SIZE * 1500;
         let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
         for start in (0..n).step_by(MAX_BLOCK_SIZE) {

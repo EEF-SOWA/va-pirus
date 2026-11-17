@@ -258,9 +258,9 @@ impl Default for VaPirusParams {
 
             osc1_wave: EnumParam::new("Osc1 Wave", Osc1Wave::Supersaw),
             osc1_level: unit_param("Osc1 Level", 0.8),
-            ss_detune: unit_param("Supersaw Detune", 0.45),
-            ss_mix: unit_param("Supersaw Mix", 0.6),
-            ss_spread: unit_param("Supersaw Spread", 0.8),
+            ss_detune: unit_param("Supersaw Detune", 0.45).with_smoother(SmoothingStyle::Linear(10.0)),
+            ss_mix: unit_param("Supersaw Mix", 0.6).with_smoother(SmoothingStyle::Linear(10.0)),
+            ss_spread: unit_param("Supersaw Spread", 0.8).with_smoother(SmoothingStyle::Linear(10.0)),
             osc2_wave: EnumParam::new("Osc2 Wave", Osc2Wave::Saw),
             osc2_semi: IntParam::new("Osc2 Semi", 0, IntRange::Linear { min: -24, max: 24 })
                 .with_unit(" st"),
@@ -270,7 +270,7 @@ impl Default for VaPirusParams {
             sub_level: unit_param("Sub Level", 0.0),
             noise_level: unit_param("Noise Level", 0.0),
 
-            hpf: hz_param("HPF", 20.0, 20.0, 2000.0),
+            hpf: hz_param("HPF", 20.0, 20.0, 2000.0).with_smoother(SmoothingStyle::Logarithmic(10.0)),
             cutoff: hz_param("Cutoff", 8000.0, 20.0, 20000.0)
                 .with_smoother(SmoothingStyle::Logarithmic(10.0)),
             resonance: unit_param("Resonance", 0.15)
@@ -656,11 +656,25 @@ impl VaPirus {
         }
 
         let osc1_wave = p.osc1_wave.value();
-        let ss_shape = SupersawShape::new(
-            p.ss_detune.value(),
-            p.ss_mix.value(),
-            p.ss_spread.value(),
-        );
+        // Per-sample values, so automating detune, mix, spread or HPF moves without steps
+        let mut ss_det = [0.0; MAX_BLOCK_SIZE];
+        let mut ss_mix = [0.0; MAX_BLOCK_SIZE];
+        let mut ss_spr = [0.0; MAX_BLOCK_SIZE];
+        let mut hpf_hz = [0.0; MAX_BLOCK_SIZE];
+        p.ss_detune.smoothed.next_block(&mut ss_det, len);
+        p.ss_mix.smoothed.next_block(&mut ss_mix, len);
+        p.ss_spread.smoothed.next_block(&mut ss_spr, len);
+        p.hpf.smoothed.next_block(&mut hpf_hz, len);
+        // Shape changes only at control rate; the HPF coefficient is per sample
+        let mut ss_shape = [SupersawShape::new(0.0, 0.0, 0.0); MAX_BLOCK_SIZE / CONTROL_RATE];
+        for (c, shape) in ss_shape.iter_mut().enumerate().take(len.div_ceil(CONTROL_RATE)) {
+            let i = c * CONTROL_RATE;
+            *shape = SupersawShape::new(ss_det[i], ss_mix[i], ss_spr[i]);
+        }
+        let mut hpf_gg = [0.0; MAX_BLOCK_SIZE];
+        for i in 0..len {
+            hpf_gg[i] = tpt_gg(hpf_hz[i], fs);
+        }
         let osc2_wave = p.osc2_wave.value();
         let osc2_ratio = ((p.osc2_semi.value() as f32 + p.osc2_fine.value() / 100.0) / 12.0).exp2();
         // Levels, drive and pulse width move in a line across the block instead of stepping at its
@@ -685,7 +699,6 @@ impl VaPirus {
         let [osc2_on, sub_on, noise_on] =
             [osc2_level, sub_level, noise_level].map(|r| r[..len].iter().any(|&x| x != 0.0));
 
-        let hpf_gg = tpt_gg(p.hpf.value(), fs);
         let two_pole = p.slope.value() == Slope::Db12;
         let key_track = p.key_track.value();
         let env_amount = p.filter_env_amount.value();
@@ -779,7 +792,7 @@ impl VaPirus {
 
                 for j in 0..OS {
                     let [mut l, mut r] = match osc1_wave {
-                        Osc1Wave::Supersaw => v.supersaw.tick(dt1, &ss_shape),
+                        Osc1Wave::Supersaw => v.supersaw.tick(dt1, &ss_shape[i / CONTROL_RATE]),
                         Osc1Wave::Saw => [v.osc1.saw(dt1); 2],
                         Osc1Wave::Pulse => [v.osc1.pulse(dt1, pw); 2],
                     };
@@ -790,7 +803,7 @@ impl VaPirus {
                         match osc2_wave {
                             Osc2Wave::Saw => [v.osc2.saw(dt2); 2],
                             Osc2Wave::Pulse => [v.osc2.pulse(dt2, pw); 2],
-                            Osc2Wave::Supersaw => v.supersaw2.tick(dt2, &ss_shape),
+                            Osc2Wave::Supersaw => v.supersaw2.tick(dt2, &ss_shape[i / CONTROL_RATE]),
                         }
                     };
                     let mut center = 0.0;
@@ -804,9 +817,9 @@ impl VaPirus {
                     r = r * osc1_level[i] + o2r * osc2_level[i] + center;
 
                     let n = i * OS + j;
-                    self.lane_x[slot * 2][n] = v.hpf[0].hp(l, hpf_gg) * in_gain;
+                    self.lane_x[slot * 2][n] = v.hpf[0].hp(l, hpf_gg[i]) * in_gain;
                     if !mono {
-                        self.lane_x[slot * 2 + 1][n] = v.hpf[1].hp(r, hpf_gg) * in_gain;
+                        self.lane_x[slot * 2 + 1][n] = v.hpf[1].hp(r, hpf_gg[i]) * in_gain;
                     }
                 }
             }
@@ -1129,6 +1142,10 @@ mod tests {
         s.params.cutoff.smoothed.reset(3000.0);
         s.params.resonance.smoothed.reset(1.0);
         s.params.gain.smoothed.reset(0.5);
+        s.params.ss_detune.smoothed.reset(0.45);
+        s.params.ss_mix.smoothed.reset(0.6);
+        s.params.ss_spread.smoothed.reset(0.8);
+        s.params.hpf.smoothed.reset(20.0);
         for i in 0..NUM_VOICES {
             let v = s.new_voice(None, 0, 40 + 2 * i as u8, 1.0);
             s.voices[i] = Some(v);
@@ -1215,6 +1232,10 @@ mod tests {
         };
         s.params.cutoff.smoothed.reset(8000.0);
         s.params.gain.smoothed.reset(0.5);
+        s.params.ss_detune.smoothed.reset(0.45);
+        s.params.ss_mix.smoothed.reset(0.6);
+        s.params.ss_spread.smoothed.reset(0.8);
+        s.params.hpf.smoothed.reset(20.0);
         s.voices[0] = Some(s.new_voice(None, 0, 60, 1.0));
         let n = MAX_BLOCK_SIZE * 188;
         let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
@@ -1251,6 +1272,10 @@ mod tests {
         };
         s.params.cutoff.smoothed.reset(3000.0);
         s.params.gain.smoothed.reset(0.5);
+        s.params.ss_detune.smoothed.reset(0.45);
+        s.params.ss_mix.smoothed.reset(0.6);
+        s.params.ss_spread.smoothed.reset(0.8);
+        s.params.hpf.smoothed.reset(20.0);
         s.voices[0] = Some(s.new_voice(None, 0, 57, 1.0));
         let n = MAX_BLOCK_SIZE * 100;
         let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
@@ -1312,6 +1337,10 @@ mod tests {
         };
         s.params.cutoff.smoothed.reset(3000.0);
         s.params.gain.smoothed.reset(0.5);
+        s.params.ss_detune.smoothed.reset(0.45);
+        s.params.ss_mix.smoothed.reset(0.6);
+        s.params.ss_spread.smoothed.reset(0.8);
+        s.params.hpf.smoothed.reset(20.0);
         s.voices[0] = Some(s.new_voice(None, 0, 60, 1.0));
         let (mut l, mut r) = (vec![0.0; MAX_BLOCK_SIZE], vec![0.0; MAX_BLOCK_SIZE]);
         for _ in 0..500 {
@@ -1350,6 +1379,10 @@ mod bench {
             };
             s.params.cutoff.smoothed.reset(3000.0);
             s.params.gain.smoothed.reset(0.5);
+            s.params.ss_detune.smoothed.reset(0.45);
+            s.params.ss_mix.smoothed.reset(0.6);
+            s.params.ss_spread.smoothed.reset(0.8);
+            s.params.hpf.smoothed.reset(20.0);
             for i in 0..NUM_VOICES {
                 s.voices[i] = Some(s.new_voice(None, 0, 40 + 2 * i as u8, 1.0));
             }
