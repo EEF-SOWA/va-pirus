@@ -13,6 +13,8 @@ const VOICE_SLOTS: usize = NUM_VOICES + 4;
 const MAX_BLOCK_SIZE: usize = 64;
 /// Voices run at 2x and are summed there, then decimated once per output channel.
 const OS: usize = 2;
+/// Pitch and cutoff are recomputed every this many samples.
+const CONTROL_RATE: usize = 4;
 
 #[derive(Enum, PartialEq, Clone, Copy)]
 pub enum Osc1Wave {
@@ -628,30 +630,37 @@ impl VaPirus {
         let lfo_pwm = p.lfo_pwm.value();
         let glide_c = exp_coef(p.glide.value() / 1000.0, sr, 4.605_17);
         let fc_max = 0.45 * fs;
+        // Without a supersaw both channels carry the same signal, so one filter serves both
+        let mono = osc1_wave != Osc1Wave::Supersaw
+            && (osc2_wave != Osc2Wave::Supersaw || osc2_level == 0.0);
         let bass_comp = p.bass_comp.value();
 
         let mut bus = [[0.0f32; MAX_BLOCK_SIZE * OS]; 2];
         for v in self.voices.iter_mut().flatten() {
             let vel_gain = 1.0 - vel_amp + vel_amp * v.velocity;
             let vel_oct = vel_cutoff * (v.velocity - 1.0);
+            let (mut dt1, mut dt2, mut g) = (0.0, 0.0, 0.0);
             for i in 0..len {
                 // Modulation runs at the base rate and holds across the oversampled pair
                 let fenv = v.flt_env.tick(&flt_c);
                 let amp = v.amp_env.tick(&amp_c) * vel_gain;
                 v.pitch += (v.target_pitch - v.pitch) * glide_c;
 
-                let hz = pitch_to_hz(v.pitch + v.drift_pitch + bend + lfo[i] * vibrato);
-                let dt1 = (hz * inv_fs).min(0.45);
-                let dt2 = (hz * osc2_ratio * inv_fs).min(0.45);
+                // exp2 and tan were half of a plain saw voice's cost at every sample; held for
+                // CONTROL_RATE samples (12 kHz at 48 kHz) the steps stay far below audibility
+                if i % CONTROL_RATE == 0 {
+                    let hz = pitch_to_hz(v.pitch + v.drift_pitch + bend + lfo[i] * vibrato);
+                    dt1 = (hz * inv_fs).min(0.45);
+                    dt2 = (hz * osc2_ratio * inv_fs).min(0.45);
+                    let oct = env_amount * fenv
+                        + key_track * (v.pitch - 60.0) / 12.0
+                        + lfo[i] * lfo_cutoff
+                        + v.drift_cutoff
+                        + vel_oct;
+                    let fc = (cutoff[i] * oct.exp2()).clamp(20.0, fc_max);
+                    g = (PI * fc * inv_fs).tan();
+                }
                 let pw = (pw_base + lfo[i] * lfo_pwm).clamp(0.05, 0.95);
-
-                let oct = env_amount * fenv
-                    + key_track * (v.pitch - 60.0) / 12.0
-                    + lfo[i] * lfo_cutoff
-                    + v.drift_cutoff
-                    + vel_oct;
-                let fc = (cutoff[i] * oct.exp2()).clamp(20.0, fc_max);
-                let g = (PI * fc * inv_fs).tan();
                 let k = res[i] * 4.2;
                 // The ladder's passband drops to 1 / (1 + k); input gain buys it back
                 let in_gain = drive * (1.0 + bass_comp * k);
@@ -672,13 +681,25 @@ impl VaPirus {
                             Osc2Wave::Supersaw => v.supersaw2.tick(dt2, &ss_shape),
                         }
                     };
-                    let center = v.sub.pulse(dt1 * 0.5, 0.5) * sub_level
-                        + v.noise.bipolar() * noise_level;
+                    let mut center = 0.0;
+                    if sub_level != 0.0 {
+                        center += v.sub.pulse(dt1 * 0.5, 0.5) * sub_level;
+                    }
+                    if noise_level != 0.0 {
+                        center += v.noise.bipolar() * noise_level;
+                    }
                     l = l * osc1_level + o2l * osc2_level + center;
                     r = r * osc1_level + o2r * osc2_level + center;
 
                     let mut out = [0.0; 2];
                     for (c, x) in [l, r].into_iter().enumerate() {
+                        if mono && c == 1 {
+                            out[1] = out[0];
+                            // Keeps the idle filter in step, so switching to a supersaw can't pop
+                            v.hpf[1] = v.hpf[0];
+                            v.ladder[1] = v.ladder[0];
+                            break;
+                        }
                         let x = v.hpf[c].hp(x, hpf_gg) * in_gain;
                         let (lp2, lp4) = v.ladder[c].tick(x, g, k);
                         out[c] = if two_pole { lp2 } else { lp4 };
@@ -1054,5 +1075,46 @@ mod tests {
         assert!(!s.voices[0].unwrap().amp_env.is_releasing());
         s.set_sustain(false);
         assert!(s.voices[0].unwrap().amp_env.is_releasing());
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// Not a pass/fail test: prints the share of one core for 16 voices per oscillator setup.
+    /// `cargo test --release bench -- --nocapture`
+    #[test]
+    fn cpu_by_config() {
+        let cases = [
+            ("saw only", Osc1Wave::Saw, 0.0),
+            ("one supersaw", Osc1Wave::Supersaw, 0.0),
+            ("two supersaws", Osc1Wave::Supersaw, 0.8),
+        ];
+        for (name, wave, osc2) in cases {
+            let mut s = VaPirus {
+                params: Arc::new(VaPirusParams {
+                    osc1_wave: EnumParam::new("Osc1 Wave", wave),
+                    osc2_wave: EnumParam::new("Osc2 Wave", Osc2Wave::Supersaw),
+                    osc2_level: unit_param("Osc2 Level", osc2),
+                    ..Default::default()
+                }),
+                sample_rate: 48_000.0,
+                ..Default::default()
+            };
+            s.params.cutoff.smoothed.reset(3000.0);
+            s.params.gain.smoothed.reset(0.5);
+            for i in 0..NUM_VOICES {
+                s.voices[i] = Some(s.new_voice(None, 0, 40 + 2 * i as u8, 1.0));
+            }
+            let n = MAX_BLOCK_SIZE * 750;
+            let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+            let t = std::time::Instant::now();
+            for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+                let mut out = [&mut l[..], &mut r[..]];
+                s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0, None);
+            }
+            println!("{name}: {:.1}% of one core", t.elapsed().as_secs_f32() * 100.0);
+        }
     }
 }

@@ -125,7 +125,11 @@ impl Supersaw {
 
 /// 2 * tanh(x / 2): unity slope at 0, so it only colors the loop once the signal gets hot.
 fn sat(x: f32) -> f32 {
-    2.0 * (0.5 * x).tanh()
+    // Pade approximant of tanh, exact to 2.5% and reaching +-1 at the clamp; libm tanh was the
+    // single most expensive call in a voice
+    let t = (0.5 * x).clamp(-3.0, 3.0);
+    let t2 = t * t;
+    2.0 * t * (27.0 + t2) / (27.0 + 9.0 * t2)
 }
 
 /// 4-pole TPT ladder (Zavalishin). The feedback is solved linearly, then the stage input
@@ -383,6 +387,15 @@ mod tests {
         };
         assert!((dc(1.0) - 1.0 / (1.0 + k)).abs() < 0.01);
         assert!((dc(1.0 + k) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sat_tracks_tanh() {
+        for i in -200..=200 {
+            let x = i as f32 * 0.1;
+            let want = 2.0 * (0.5 * x).tanh();
+            assert!((sat(x) - want).abs() < 0.05, "x={x}: {} vs {want}", sat(x));
+        }
     }
 
     #[test]
