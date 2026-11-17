@@ -3,7 +3,10 @@
 Read `progress.md` first for status. This file is what you need to continue without the chat history.
 
 ## What this is
-Polyphonic virtual analog synth for trance/euphoric sounds. nih-plug (rev `de42101`, same as `~/dev/multi-fx-rack`), VST3 + CLAP, egui editor (currently the generic slider list). Architecture borrows from Diva-style VAs; it is an original synth, not a clone of any product.
+Polyphonic virtual analog synth for trance/euphoric sounds. nice-plug 0.4.2 + nice-plug-egui 0.6
+(egui 0.37), VST3 + CLAP, sectioned egui editor. Architecture borrows from Diva-style VAs; it is an
+original synth, not a clone of any product. Migration history: nih-plug until commit `4617ded`;
+nice-plug in `862ab9c`. Parameter IDs did not change.
 
 ## State of the tree
 - `main` at `45f2878`, pushed.

@@ -12,6 +12,13 @@ Updated 2026-11-17. Repo: github.com/eefsowa-source/va-pirus (private), last com
 | M5 | 5 patches (`docs/patches.md`), user approved the sound | Recordings measured; user listening |
 | CPU | 13.2% -> 10.7% -> 6.1% of one core, 16 voices of dual supersaw (interleaved ladders, BLEP4 naive-plus-edge oscillators) | Bench; interleaving alone nulled to -223 dB against the previous build |
 | Quality | Aliases -52..-62 dB -> -79..-86 dB (osc alone, 1-5 kHz fundamentals); cutoff interpolated per sample; levels, drive and PW ramp per block | Probe + `blep4_oscillators_keep_aliases_under_75_db`; A/B band deltas <= 0.64 dB (`target/ab/commercial`) |
+| Migration | nih-plug -> nice-plug 0.4.2 / nice-plug-egui 0.6 (egui 0.37); parameter IDs unchanged | Tests 23 pass, no warnings; clap-validator 36 pass, 0 fail |
+| Live check | "virus" loads on nice-plug, 5 Pirus tracks restore patch values, editor opens/closes 5x, captured 2 bars (peak -13.1 dBFS, no clipping, expected C/E/G partials) | Live 12.4.6 VST3 + ableton-cli capture, 2026-11-17 |
+
+Known Live quirk (pre-existing, also on nih-plug): the "virus" set was saved before the Chorus
+parameter existed, so Live keeps its old 43-parameter map and hides Chorus. A fresh VA Pirus
+instance exposes all 44. Refresh the device (delete and re-add, or re-save the parameter
+configuration) to see Chorus in that set.
 | W1 | Juno-style chorus, modes I/II, default Off | Unit tests + offline renders. Not yet switched on in Live |
 
 Tests: 23 pass (`cargo test --release --lib`). clap-validator: 36 pass, 0 fail (nice-plug 0.4.2; was 32/4 on nih-plug).
