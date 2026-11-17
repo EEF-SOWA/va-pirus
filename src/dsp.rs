@@ -196,6 +196,8 @@ const LN_100: f32 = 4.605_17;
 const ATTACK_TARGET: f32 = 1.3;
 /// Release ends here; an exponential tail never reaches 0 on its own.
 const ENV_FLOOR: f32 = 1e-4;
+/// A stolen voice fades out over this long; cutting it outright clicks.
+const KILL_SEC: f32 = 0.003;
 
 #[derive(Clone, Copy)]
 pub struct AdsrCoefs {
@@ -203,6 +205,7 @@ pub struct AdsrCoefs {
     decay: f32,
     sustain: f32,
     release: f32,
+    kill: f32,
 }
 
 impl AdsrCoefs {
@@ -214,6 +217,7 @@ impl AdsrCoefs {
             decay: exp_coef(d, sr, LN_100),
             sustain: s,
             release: exp_coef(r, sr, LN_100),
+            kill: exp_coef(KILL_SEC, sr, (1.0 / ENV_FLOOR).ln()),
         }
     }
 }
@@ -223,6 +227,8 @@ enum Stage {
     Attack,
     Decay,
     Release,
+    /// Fast fade of a stolen voice
+    Kill,
     Off,
 }
 
@@ -248,13 +254,23 @@ impl Adsr {
     }
 
     pub fn gate_off(&mut self) {
-        if self.stage != Stage::Off {
+        if matches!(self.stage, Stage::Attack | Stage::Decay) {
             self.stage = Stage::Release;
         }
     }
 
+    pub fn kill(&mut self) {
+        if self.stage != Stage::Off {
+            self.stage = Stage::Kill;
+        }
+    }
+
     pub fn is_releasing(&self) -> bool {
-        matches!(self.stage, Stage::Release | Stage::Off)
+        matches!(self.stage, Stage::Release | Stage::Kill | Stage::Off)
+    }
+
+    pub fn is_killed(&self) -> bool {
+        self.stage == Stage::Kill
     }
 
     pub fn is_off(&self) -> bool {
@@ -271,8 +287,9 @@ impl Adsr {
                 }
             }
             Stage::Decay => self.level += (c.sustain - self.level) * c.decay,
-            Stage::Release => {
-                self.level -= self.level * c.release;
+            Stage::Release | Stage::Kill => {
+                let coef = if self.stage == Stage::Kill { c.kill } else { c.release };
+                self.level -= self.level * coef;
                 if self.level < ENV_FLOOR {
                     self.level = 0.0;
                     self.stage = Stage::Off;
@@ -357,6 +374,18 @@ mod tests {
     }
 
     #[test]
+    fn input_gain_of_one_plus_k_restores_ladder_dc_gain() {
+        let g = (PI * 1000.0 / FS).tan();
+        let k = 3.5;
+        let dc = |in_gain: f32| {
+            let mut f = Ladder::default();
+            (0..FS as usize).map(|_| f.tick(0.01 * in_gain, g, k).1).last().unwrap() / 0.01
+        };
+        assert!((dc(1.0) - 1.0 / (1.0 + k)).abs() < 0.01);
+        assert!((dc(1.0 + k) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
     fn ladder_stays_finite_at_extremes() {
         let mut f = Ladder::default();
         let g = (PI * 0.45).tan();
@@ -381,6 +410,24 @@ mod tests {
         e.gate_off();
         // 1e-4 from 0.5 is ~1.85x the set release time
         for _ in 0..(0.2 * FS) as usize {
+            e.tick(&c);
+        }
+        assert!(e.is_off());
+    }
+
+    #[test]
+    fn killed_voice_fades_out_within_kill_time() {
+        // Long release, so only the kill path can end it this fast
+        let c = AdsrCoefs::new(0.0, 0.1, 1.0, 5.0, FS);
+        let mut e = Adsr::default();
+        e.gate_on();
+        e.tick(&c);
+        e.kill();
+        e.gate_off(); // must not turn the fast fade back into the slow release
+        let n = (KILL_SEC * FS) as usize + 2;
+        let first = e.tick(&c);
+        assert!(first > 0.5, "kill must fade, not cut: {first}");
+        for _ in 0..n {
             e.tick(&c);
         }
         assert!(e.is_off());

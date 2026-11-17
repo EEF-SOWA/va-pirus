@@ -7,6 +7,8 @@ mod dsp;
 use dsp::*;
 
 const NUM_VOICES: usize = 16;
+/// Spare slots so stolen voices can finish their fade while the new note plays.
+const VOICE_SLOTS: usize = NUM_VOICES + 4;
 /// Events split blocks further; params are read once per block of at most this many samples.
 const MAX_BLOCK_SIZE: usize = 64;
 /// Voices run at 2x and are summed there, then decimated once per output channel.
@@ -23,6 +25,8 @@ pub enum Osc1Wave {
 pub enum Osc2Wave {
     Saw,
     Pulse,
+    // Appended last so saved Saw/Pulse indices keep their meaning
+    Supersaw,
 }
 
 #[derive(Enum, PartialEq, Clone, Copy)]
@@ -100,6 +104,8 @@ pub struct VaPirusParams {
     cutoff: FloatParam,
     #[id = "res"]
     resonance: FloatParam,
+    #[id = "res_comp"]
+    bass_comp: FloatParam,
     #[id = "slope"]
     slope: EnumParam<Slope>,
     #[id = "drive"]
@@ -143,6 +149,13 @@ pub struct VaPirusParams {
     lfo_cutoff: FloatParam,
     #[id = "lfo_pwm"]
     lfo_pwm: FloatParam,
+    #[id = "lfo_amp"]
+    lfo_amp: FloatParam,
+
+    #[id = "bend_rng"]
+    bend_range: IntParam,
+    #[id = "mw_vib"]
+    wheel_vibrato: FloatParam,
 
     #[id = "mode"]
     voice_mode: EnumParam<VoiceMode>,
@@ -219,6 +232,7 @@ impl Default for VaPirusParams {
                 .with_smoother(SmoothingStyle::Logarithmic(10.0)),
             resonance: unit_param("Resonance", 0.15)
                 .with_smoother(SmoothingStyle::Linear(10.0)),
+            bass_comp: unit_param("Bass Comp", 0.5),
             slope: EnumParam::new("Slope", Slope::Db24),
             drive: linear_param("Drive", 0.0, 0.0, 24.0, " dB"),
             key_track: unit_param("Key Track", 0.5),
@@ -242,13 +256,20 @@ impl Default for VaPirusParams {
             lfo_pitch: linear_param("LFO > Pitch", 0.0, 0.0, 12.0, " st"),
             lfo_cutoff: linear_param("LFO > Cutoff", 0.0, 0.0, 4.0, " oct"),
             lfo_pwm: linear_param("LFO > PWM", 0.0, 0.0, 0.45, ""),
+            lfo_amp: unit_param("LFO > Amp", 0.0),
+
+            bend_range: IntParam::new("Bend Range", 2, IntRange::Linear { min: 0, max: 24 })
+                .with_unit(" st"),
+            wheel_vibrato: linear_param("Wheel > Vibrato", 0.5, 0.0, 2.0, " st"),
 
             voice_mode: EnumParam::new("Voice Mode", VoiceMode::Poly),
             glide: ms_param("Glide", 0.0, 2000.0),
             drift: unit_param("Drift", 0.3),
             gain: FloatParam::new(
                 "Gain",
-                util::db_to_gain(-9.0),
+                // A 4-note chord peaked at -0.7 dBFS at -9 dB in Live; full pads need ~6 dB more
+                // room, and Bass Comp's default adds ~2.4 dB at the default resonance
+                util::db_to_gain(-18.0),
                 FloatRange::Skewed {
                     min: util::db_to_gain(-36.0),
                     max: util::db_to_gain(6.0),
@@ -280,6 +301,7 @@ struct Voice {
     drift_cutoff: f32,
 
     supersaw: Supersaw,
+    supersaw2: Supersaw,
     osc1: Osc,
     osc2: Osc,
     sub: Osc,
@@ -288,13 +310,15 @@ struct Voice {
     ladder: [Ladder; 2],
     amp_env: Adsr,
     flt_env: Adsr,
+    /// Key released while the sustain pedal was down.
+    sustained: bool,
 }
 
 pub struct VaPirus {
     params: Arc<VaPirusParams>,
     sample_rate: f32,
     rng: Rng,
-    voices: [Option<Voice>; NUM_VOICES],
+    voices: [Option<Voice>; VOICE_SLOTS],
     next_internal_voice_id: u64,
     /// Pitch of the last note played; poly and mono glide start from here.
     last_pitch: f32,
@@ -302,7 +326,13 @@ pub struct VaPirus {
     held: [u8; 16],
     held_len: usize,
     lfo_phase: f32,
+    /// LFO > Amp gain after a ~1 ms smoother, so a square gate doesn't click.
+    lfo_gate: f32,
     decimators: [Decimator; 2],
+    sustain: bool,
+    /// Pitch bend in [-1, 1], scaled by the bend range at render time.
+    bend: f32,
+    mod_wheel: f32,
 }
 
 impl Default for VaPirus {
@@ -311,13 +341,17 @@ impl Default for VaPirus {
             params: Arc::new(VaPirusParams::default()),
             sample_rate: 44_100.0,
             rng: Rng(0x1234_5678),
-            voices: [None; NUM_VOICES],
+            voices: [None; VOICE_SLOTS],
             next_internal_voice_id: 0,
             last_pitch: 60.0,
             held: [0; 16],
             held_len: 0,
             lfo_phase: 0.0,
+            lfo_gate: 1.0,
             decimators: Default::default(),
+            sustain: false,
+            bend: 0.0,
+            mod_wheel: 0.0,
         }
     }
 }
@@ -339,7 +373,7 @@ impl Plugin for VaPirus {
         ..AudioIOLayout::const_default()
     }];
 
-    const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
 
     type SysExMessage = ();
     type BackgroundTask = ();
@@ -376,10 +410,14 @@ impl Plugin for VaPirus {
     fn reset(&mut self) {
         // Same seed every time, so offline renders come out identical
         self.rng = Rng(0x1234_5678);
-        self.voices = [None; NUM_VOICES];
+        self.voices = [None; VOICE_SLOTS];
+        self.sustain = false;
+        self.bend = 0.0;
+        self.mod_wheel = 0.0;
         self.next_internal_voice_id = 0;
         self.held_len = 0;
         self.lfo_phase = 0.0;
+        self.lfo_gate = 1.0;
         self.decimators = Default::default();
     }
 
@@ -391,7 +429,15 @@ impl Plugin for VaPirus {
     ) -> ProcessStatus {
         let num_samples = buffer.samples();
         let output = buffer.as_slice();
-        let tempo = context.transport().tempo.unwrap_or(120.0) as f32;
+        let transport = context.transport();
+        let tempo = transport.tempo.unwrap_or(120.0) as f32;
+        // Synced LFOs lock to this while playing; stopped, they run free
+        let pos_beats = if transport.playing {
+            transport.pos_beats()
+        } else {
+            None
+        };
+        let beats_per_sample = tempo as f64 / 60.0 / self.sample_rate as f64;
 
         let mut next_event = context.next_event();
         let mut block_start = 0;
@@ -431,6 +477,13 @@ impl Plugin for VaPirus {
                                 channel,
                                 note,
                             } => self.choke(context, timing, voice_id, channel, note),
+                            NoteEvent::MidiCC { cc: 1, value, .. } => self.mod_wheel = value,
+                            NoteEvent::MidiCC { cc: 64, value, .. } => {
+                                self.set_sustain(value >= 0.5)
+                            }
+                            NoteEvent::MidiPitchBend { value, .. } => {
+                                self.bend = value * 2.0 - 1.0
+                            }
                             _ => (),
                         }
                         next_event = context.next_event();
@@ -443,7 +496,8 @@ impl Plugin for VaPirus {
                 }
             }
 
-            self.render(output, block_start, block_end, tempo);
+            let block_pos = pos_beats.map(|p| p + block_start as f64 * beats_per_sample);
+            self.render(output, block_start, block_end, tempo, block_pos);
 
             for voice in self.voices.iter_mut() {
                 if let Some(v) = voice {
@@ -468,7 +522,15 @@ impl Plugin for VaPirus {
 }
 
 impl VaPirus {
-    fn render(&mut self, output: &mut [&mut [f32]], start: usize, end: usize, tempo: f32) {
+    /// `pos_beats`: transport position at `start`, `None` when stopped.
+    fn render(
+        &mut self,
+        output: &mut [&mut [f32]],
+        start: usize,
+        end: usize,
+        tempo: f32,
+        pos_beats: Option<f64>,
+    ) {
         let p = &self.params;
         let len = end - start;
         let sr = self.sample_rate;
@@ -482,7 +544,7 @@ impl VaPirus {
         p.resonance.smoothed.next_block(&mut res, len);
         p.gain.smoothed.next_block(&mut gain, len);
 
-        // Shared LFO; free-running, not locked to the bar
+        // Shared LFO. Synced, it re-locks to the bar every block while the transport plays.
         let lfo_hz = match p.lfo_sync.value() {
             LfoSync::Off => p.lfo_rate.value(),
             sync => {
@@ -493,12 +555,18 @@ impl VaPirus {
                     LfoSync::Eighth => 0.5,
                     _ => 0.25,
                 };
+                if let Some(pos) = pos_beats {
+                    self.lfo_phase = (pos / beats as f64).rem_euclid(1.0) as f32;
+                }
                 tempo / 60.0 / beats
             }
         };
+        let lfo_amp = p.lfo_amp.value();
+        let gate_c = exp_coef(0.001, sr, 1.0);
+        let mut gate = [1.0; MAX_BLOCK_SIZE];
         let shape = p.lfo_shape.value();
         let mut lfo = [0.0; MAX_BLOCK_SIZE];
-        for l in lfo.iter_mut().take(len) {
+        for (l, g) in lfo.iter_mut().zip(gate.iter_mut()).take(len) {
             let t = self.lfo_phase;
             *l = match shape {
                 LfoShape::Sine => (2.0 * PI * t).sin(),
@@ -513,6 +581,10 @@ impl VaPirus {
                 }
             };
             self.lfo_phase = (t + lfo_hz / sr).fract();
+            // Depth 1 swings the gain between 0 (LFO at -1) and 1 (LFO at +1)
+            let target = 1.0 - lfo_amp * (1.0 - *l) * 0.5;
+            self.lfo_gate += (target - self.lfo_gate) * gate_c;
+            *g = self.lfo_gate;
         }
 
         let osc1_wave = p.osc1_wave.value();
@@ -522,7 +594,7 @@ impl VaPirus {
             p.ss_mix.value(),
             p.ss_spread.value(),
         );
-        let osc2_pulse = p.osc2_wave.value() == Osc2Wave::Pulse;
+        let osc2_wave = p.osc2_wave.value();
         let osc2_ratio = ((p.osc2_semi.value() as f32 + p.osc2_fine.value() / 100.0) / 12.0).exp2();
         let osc2_level = p.osc2_level.value();
         let pw_base = p.pulse_width.value();
@@ -550,11 +622,13 @@ impl VaPirus {
             sr,
         );
         let vel_amp = p.vel_amp.value();
-        let lfo_pitch = p.lfo_pitch.value();
+        let vibrato = p.lfo_pitch.value() + self.mod_wheel * p.wheel_vibrato.value();
+        let bend = self.bend * p.bend_range.value() as f32;
         let lfo_cutoff = p.lfo_cutoff.value();
         let lfo_pwm = p.lfo_pwm.value();
         let glide_c = exp_coef(p.glide.value() / 1000.0, sr, 4.605_17);
         let fc_max = 0.45 * fs;
+        let bass_comp = p.bass_comp.value();
 
         let mut bus = [[0.0f32; MAX_BLOCK_SIZE * OS]; 2];
         for v in self.voices.iter_mut().flatten() {
@@ -566,7 +640,7 @@ impl VaPirus {
                 let amp = v.amp_env.tick(&amp_c) * vel_gain;
                 v.pitch += (v.target_pitch - v.pitch) * glide_c;
 
-                let hz = pitch_to_hz(v.pitch + v.drift_pitch + lfo[i] * lfo_pitch);
+                let hz = pitch_to_hz(v.pitch + v.drift_pitch + bend + lfo[i] * vibrato);
                 let dt1 = (hz * inv_fs).min(0.45);
                 let dt2 = (hz * osc2_ratio * inv_fs).min(0.45);
                 let pw = (pw_base + lfo[i] * lfo_pwm).clamp(0.05, 0.95);
@@ -579,6 +653,8 @@ impl VaPirus {
                 let fc = (cutoff[i] * oct.exp2()).clamp(20.0, fc_max);
                 let g = (PI * fc * inv_fs).tan();
                 let k = res[i] * 4.2;
+                // The ladder's passband drops to 1 / (1 + k); input gain buys it back
+                let in_gain = drive * (1.0 + bass_comp * k);
 
                 for j in 0..OS {
                     let [mut l, mut r] = match osc1_wave {
@@ -586,20 +662,24 @@ impl VaPirus {
                         Osc1Wave::Saw => [v.osc1.saw(dt1); 2],
                         Osc1Wave::Pulse => [v.osc1.pulse(dt1, pw); 2],
                     };
-                    let o2 = if osc2_pulse {
-                        v.osc2.pulse(dt2, pw)
+                    // Skipped at zero level: a second supersaw doubles the voice's CPU
+                    let [o2l, o2r] = if osc2_level == 0.0 {
+                        [0.0; 2]
                     } else {
-                        v.osc2.saw(dt2)
+                        match osc2_wave {
+                            Osc2Wave::Saw => [v.osc2.saw(dt2); 2],
+                            Osc2Wave::Pulse => [v.osc2.pulse(dt2, pw); 2],
+                            Osc2Wave::Supersaw => v.supersaw2.tick(dt2, &ss_shape),
+                        }
                     };
-                    let center = o2 * osc2_level
-                        + v.sub.pulse(dt1 * 0.5, 0.5) * sub_level
+                    let center = v.sub.pulse(dt1 * 0.5, 0.5) * sub_level
                         + v.noise.bipolar() * noise_level;
-                    l = l * osc1_level + center;
-                    r = r * osc1_level + center;
+                    l = l * osc1_level + o2l * osc2_level + center;
+                    r = r * osc1_level + o2r * osc2_level + center;
 
                     let mut out = [0.0; 2];
                     for (c, x) in [l, r].into_iter().enumerate() {
-                        let x = v.hpf[c].hp(x, hpf_gg) * drive;
+                        let x = v.hpf[c].hp(x, hpf_gg) * in_gain;
                         let (lp2, lp4) = v.ladder[c].tick(x, g, k);
                         out[c] = if two_pole { lp2 } else { lp4 };
                     }
@@ -612,7 +692,7 @@ impl VaPirus {
         for c in 0..2 {
             for i in 0..len {
                 let y = self.decimators[c].down(bus[c][i * OS], bus[c][i * OS + 1]);
-                output[c][start + i] = y * gain[i];
+                output[c][start + i] = y * gain[i] * gate[i];
             }
         }
     }
@@ -621,9 +701,9 @@ impl VaPirus {
         let drift = self.params.drift.value();
         let glide = self.params.glide.value() > 0.0;
         let rng = &mut self.rng;
-        let mut supersaw = Supersaw::default();
+        let (mut supersaw, mut supersaw2) = (Supersaw::default(), Supersaw::default());
         // Random phases, or the 7 saws start aligned and sweep through a flanged "zip"
-        for s in supersaw.saws.iter_mut() {
+        for s in supersaw.saws.iter_mut().chain(supersaw2.saws.iter_mut()) {
             s.phase = rng.next();
         }
         let mut amp_env = Adsr::default();
@@ -642,6 +722,7 @@ impl VaPirus {
             drift_pitch: rng.bipolar() * drift * 0.1,
             drift_cutoff: rng.bipolar() * drift * 0.15,
             supersaw,
+            supersaw2,
             osc1: Osc { phase: rng.next() },
             osc2: Osc { phase: rng.next() },
             sub: Osc::default(),
@@ -650,6 +731,7 @@ impl VaPirus {
             ladder: Default::default(),
             amp_env,
             flt_env,
+            sustained: false,
         };
         self.next_internal_voice_id = self.next_internal_voice_id.wrapping_add(1);
         voice
@@ -678,6 +760,7 @@ impl VaPirus {
             if let Some(v) = self.voices[0].as_mut() {
                 // Overlapping notes slide without retriggering; a releasing voice restarts its
                 // envelopes from where they are
+                v.sustained = false;
                 if v.amp_env.is_releasing() {
                     v.velocity = velocity;
                     v.amp_env.gate_on();
@@ -698,17 +781,29 @@ impl VaPirus {
 
         let voice = self.new_voice(voice_id, channel, note, velocity);
         self.last_pitch = note as f32;
+        if !mono {
+            let sounding = self.voices.iter().flatten().filter(|v| !v.amp_env.is_killed());
+            if sounding.count() >= NUM_VOICES {
+                // Steal the oldest releasing voice first, then the oldest held one
+                if let Some(v) = self
+                    .voices
+                    .iter_mut()
+                    .flatten()
+                    .filter(|v| !v.amp_env.is_killed())
+                    .min_by_key(|v| (!v.amp_env.is_releasing(), v.internal_voice_id))
+                {
+                    v.amp_env.kill();
+                }
+            }
+        }
         let slot = if mono {
             0
         } else if let Some(free) = self.voices.iter().position(|v| v.is_none()) {
             free
         } else {
-            // Steal the oldest releasing voice first, then the oldest held one
-            (0..NUM_VOICES)
-                .min_by_key(|&i| {
-                    let v = self.voices[i].as_ref().unwrap();
-                    (!v.amp_env.is_releasing(), v.internal_voice_id)
-                })
+            // Only when more steals than spare slots land within one fade: cut the oldest
+            (0..VOICE_SLOTS)
+                .min_by_key(|&i| self.voices[i].as_ref().unwrap().internal_voice_id)
                 .unwrap()
         };
         self.voices[slot]
@@ -737,10 +832,15 @@ impl VaPirus {
             }
         }
 
+        let sustain = self.sustain;
         for v in self.voices.iter_mut().flatten() {
             if voice_id == Some(v.voice_id) || (channel == v.channel && note == v.note) {
-                v.amp_env.gate_off();
-                v.flt_env.gate_off();
+                if sustain {
+                    v.sustained = true;
+                } else {
+                    v.amp_env.gate_off();
+                    v.flt_env.gate_off();
+                }
                 if voice_id.is_some() {
                     return;
                 }
@@ -767,6 +867,17 @@ impl VaPirus {
                     });
                     *voice = None;
                 }
+            }
+        }
+    }
+
+    fn set_sustain(&mut self, on: bool) {
+        self.sustain = on;
+        if !on {
+            for v in self.voices.iter_mut().flatten().filter(|v| v.sustained) {
+                v.sustained = false;
+                v.amp_env.gate_off();
+                v.flt_env.gate_off();
             }
         }
     }
@@ -807,11 +918,16 @@ nih_export_vst3!(VaPirus);
 mod tests {
     use super::*;
 
-    /// Worst case: 16 supersaw voices at full resonance. `cargo test --release -- --nocapture`
-    /// prints the share of one core.
+    /// Worst case: 16 voices of two supersaws each at full resonance.
+    /// `cargo test --release -- --nocapture` prints the share of one core.
     #[test]
     fn sixteen_supersaw_voices_render_finite() {
         let mut s = VaPirus {
+            params: Arc::new(VaPirusParams {
+                osc2_wave: EnumParam::new("Osc2 Wave", Osc2Wave::Supersaw),
+                osc2_level: unit_param("Osc2 Level", 0.8),
+                ..Default::default()
+            }),
             sample_rate: 48_000.0,
             ..Default::default()
         };
@@ -828,7 +944,7 @@ mod tests {
         let t = std::time::Instant::now();
         for start in (0..n).step_by(MAX_BLOCK_SIZE) {
             let mut out = [&mut l[..], &mut r[..]];
-            s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0);
+            s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0, None);
         }
         println!("1 s of audio took {:.1}% of one core", t.elapsed().as_secs_f32() * 100.0);
         assert!(l.iter().chain(&r).all(|x| x.is_finite() && x.abs() < 20.0));
@@ -871,9 +987,72 @@ mod tests {
         for i in 0..NUM_VOICES {
             assert!(s.note_on(Some(i as i32), 0, 40 + i as u8, 1.0).is_none());
         }
+        let killed = |s: &VaPirus, id: i32| {
+            s.voices
+                .iter()
+                .flatten()
+                .any(|v| v.voice_id == id && v.amp_env.is_killed())
+        };
         s.note_off(Some(5), 0, 45);
-        assert_eq!(s.note_on(Some(99), 0, 90, 1.0), Some((5, 0, 45)));
+        // Stolen voices fade in a spare slot instead of being cut
+        assert!(s.note_on(Some(99), 0, 90, 1.0).is_none());
+        assert!(killed(&s, 5));
         // Next steal takes the oldest held voice
-        assert_eq!(s.note_on(Some(100), 0, 91, 1.0), Some((0, 0, 40)));
+        assert!(s.note_on(Some(100), 0, 91, 1.0).is_none());
+        assert!(killed(&s, 0));
+        // Fill the remaining spare slots; once every slot is taken, the oldest is cut
+        for id in 101..103 {
+            assert!(s.note_on(Some(id), 0, 92, 1.0).is_none());
+        }
+        assert_eq!(s.note_on(Some(103), 0, 93, 1.0), Some((0, 0, 40)));
+    }
+
+    /// Renders one held note through a 1/16 square LFO > Amp gate at 120 BPM, 48 kHz.
+    fn render_gated(start_beat: f64) -> Vec<f32> {
+        let mut s = VaPirus {
+            params: Arc::new(VaPirusParams {
+                lfo_shape: EnumParam::new("LFO Shape", LfoShape::Square),
+                lfo_sync: EnumParam::new("LFO Sync", LfoSync::Sixteenth),
+                lfo_amp: unit_param("LFO > Amp", 1.0),
+                ..Default::default()
+            }),
+            sample_rate: 48_000.0,
+            ..Default::default()
+        };
+        s.params.cutoff.smoothed.reset(8000.0);
+        s.params.gain.smoothed.reset(0.5);
+        s.voices[0] = Some(s.new_voice(None, 0, 60, 1.0));
+        let n = MAX_BLOCK_SIZE * 188;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+            let pos = start_beat + start as f64 * 120.0 / 60.0 / 48_000.0;
+            let mut out = [&mut l[..], &mut r[..]];
+            s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0, Some(pos));
+        }
+        l
+    }
+
+    #[test]
+    fn synced_lfo_gate_locks_to_transport() {
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        // A 1/16 at 120 BPM is 6000 samples: open for 3000, closed for 3000
+        let on_beat = render_gated(0.0);
+        assert!(rms(&on_beat[500..2800]) > 0.01);
+        assert!(rms(&on_beat[3500..5800]) < 1e-3);
+        // Starting half a 1/16 later puts the closed half first
+        let off_beat = render_gated(0.125);
+        assert!(rms(&off_beat[500..2800]) < 1e-3);
+        assert!(rms(&off_beat[3500..5800]) > 0.01);
+    }
+
+    #[test]
+    fn sustain_pedal_holds_released_keys() {
+        let mut s = VaPirus::default();
+        s.note_on(Some(1), 0, 60, 1.0);
+        s.set_sustain(true);
+        s.note_off(Some(1), 0, 60);
+        assert!(!s.voices[0].unwrap().amp_env.is_releasing());
+        s.set_sustain(false);
+        assert!(s.voices[0].unwrap().amp_env.is_releasing());
     }
 }
