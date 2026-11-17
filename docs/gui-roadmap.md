@@ -15,13 +15,26 @@ Status 2026-11-17: the editor is nih_plug_egui's generic slider list (`src/lib.r
 - `drag_normalized()`, `value_display()`, label fitting.
 - The rack's GBA pixel theme stays there. VA Pirus gets its own colors and font. Port the interaction code, not the look.
 
+## Visual references
+Take structure and ideas from these, not their look: no copied artwork, colors, logos or panel graphics.
+
+| Reference | Take | Applies to |
+|---|---|---|
+| **Roland JP-8000/8080 front panel** (where the supersaw comes from) | Labeled section strips with few controls each. Envelopes as 4 vertical sliders, which read faster than 4 knobs. | G2: ADSR sections use sliders. |
+| **u-he Diva** (the sound reference) | Modules laid out in signal-flow order, Cutoff as the largest control, zoom steps instead of free resize. | G2 layout order, G4 scale. |
+| **Vital** | Envelope and LFO drawn as curves that follow the knobs. The filter response is drawn too, but G3 skips that. | G3 previews (display only, no drag-to-edit). |
+| **TAL-U-NO-LX** | A flat, readable panel at a fixed size: what a one-screen VA looks like without a skin. | Overall density check. |
+| **Surge XT** (open source, GPL: don't copy code) | Fitting a dense synth on one screen; keyboard navigation and screen-reader labels on controls. | G5 accessibility pass (egui `Response::widget_info`). |
+
+Implementation references: nih-plug `plugins/examples/gain_gui_egui` (editor state, `ResizableWindow`), multi-fx-rack `knob()`, and the egui demo's `Painter` examples for curves.
+
 ## Layout (all 43 params)
 ```
 +-- OSC ------------------------------------------+-- FILTER ------------------------------+
 | Osc1 [SS|Saw|Pls] Lvl  Detune Mix Spread         | Cutoff(big) Reso  Bass Comp  [24|12]   |
 | Osc2 [Saw|Pls|SS] Lvl  Semi Fine   PW Sub Noise  | HPF  Drive  Key  Env  Vel>Cut          |
 +-- FILTER ENV ----+-- AMP ENV ---------+-- LFO ----------------------+-- PLAY ------------+
-| A  D  S  R       | A  D  S  R  Vel    | [Sin|Tri|Saw|Sq] [sync]     | [Poly|Mono] Glide  |
+| A  D  S  R (sl.) | A  D  S  R (sl.) Vel | [Sin|Tri|Saw|Sq] [sync]     | [Poly|Mono] Glide  |
 | (curve)          | (curve)            | Rate Pitch Cut PWM Amp      | Bend Wheel Drift   |
 |                  |                    | (shape preview)             | Gain  (meter)      |
 +------------------+--------------------+-----------------------------+--------------------+
@@ -32,7 +45,7 @@ Section counts: OSC 12, FILTER 9, FILTER ENV 4, AMP ENV 5, LFO 7, PLAY 6 = 43. T
 
 | | Work | Done when |
 |---|---|---|
-| **G1 Widgets** | `src/editor.rs`: port the knob; add a segmented enum selector and a section frame. Shift-drag for fine steps. Big knob variant for Cutoff. | Knob and selector drive a param in the standalone/Live, gestures record automation in Live, double-click resets. |
+| **G1 Widgets** | `src/editor.rs`: port the knob; add a vertical slider for envelopes (same gesture/reset code as the knob), a segmented enum selector and a section frame. Shift-drag for fine steps. Big knob variant for Cutoff. | Knob and selector drive a param in the standalone/Live, gestures record automation in Live, double-click resets. |
 | **G2 Layout** | The panel above with all 43 params; theme tokens in one place; Rate greys out when Sync is on. | Test: every id in `params.param_map()` (except `editor-state`) appears in the layout's id list, so a new param can't be left off the panel. |
 | **G3 Feedback** | ADSR curves and LFO shape preview drawn from param values (no audio-thread data). Output peak meter via one `Arc<AtomicF32>` written once per block. | Curves follow knob moves; meter falls to zero after release; `assert_process_allocs` still silent. |
 | **G4 Scale** | 100/125/150% selector stored in the persisted editor state. | Reopening the editor keeps the scale; text stays sharp on Retina. |

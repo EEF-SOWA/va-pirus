@@ -21,4 +21,4 @@ clap-validator: 32 passed, 4 failed. The failures (`state-invalid-random`, `stat
 - LFO sync locks to the host bar while playing (checked by recording a 1/16 square gate in Live: open/closed windows alternate at -20/-150 dB from the downbeat). LFO > Amp is the trance gate.
 - Osc2 can be a second supersaw (shares detune/mix/spread). Bass Comp (default 50%) adds back the bass the ladder loses at high resonance. 16 voices of dual supersaw: 13% of one core.
 - Known: typing a value into Live's Hz param box (e.g. `1234`) is rejected; dragging and automation work.
-- M4: sectioned knob editor. M5: tune 5 patches by ear.
+- M5 done: 5 patches in `docs/patches.md`. Next: M4 editor, see `docs/gui-roadmap.md`.
