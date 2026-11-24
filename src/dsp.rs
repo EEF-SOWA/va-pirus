@@ -75,6 +75,51 @@ impl Osc {
         self.shift()
     }
 
+    /// `saw` hard-synced: `reset` is the fraction of this sample at which the master wrapped.
+    pub fn saw_sync(&mut self, dt: f32, reset: Option<f32>) -> f32 {
+        let Some(dm) = reset else { return self.saw(dt) };
+        let t = self.phase;
+        self.z[1] += 2.0 * t - 1.0;
+        // Phase at the reset instant; a wrap of its own before that still needs its step
+        let mut ts = t + dt * dm;
+        if ts >= 1.0 {
+            ts -= 1.0;
+            self.step((1.0 - t) / dt, -2.0);
+        }
+        // The ramp drops from 2 ts - 1 back to -1
+        self.step(dm, -2.0 * ts);
+        self.phase = dt * (1.0 - dm);
+        self.shift()
+    }
+
+    /// `pulse` hard-synced, as `saw_sync`.
+    pub fn pulse_sync(&mut self, dt: f32, pw: f32, reset: Option<f32>) -> f32 {
+        let Some(dm) = reset else { return self.pulse(dt, pw) };
+        let t = self.phase;
+        self.z[1] += if t < pw { 1.0 } else { -1.0 } - (2.0 * pw - 1.0);
+        let mut ts = t + dt * dm;
+        if t < pw && ts >= pw {
+            self.step((pw - t) / dt, -2.0);
+        }
+        if ts >= 1.0 {
+            ts -= 1.0;
+            self.step((1.0 - t) / dt, 2.0);
+            if ts >= pw {
+                self.step((1.0 - t + pw) / dt, -2.0);
+            }
+        }
+        // The reset returns a low pulse to its high part
+        if ts >= pw {
+            self.step(dm, 2.0);
+        }
+        let next = dt * (1.0 - dm);
+        if next >= pw {
+            self.step(dm + pw / dt, -2.0);
+        }
+        self.phase = next;
+        self.shift()
+    }
+
     fn step(&mut self, d: f32, h: f32) {
         for (z, w) in self.z.iter_mut().zip(blep4(d)) {
             *z += h * w;
@@ -1320,6 +1365,27 @@ mod tests {
         assert!(gain(&MIX_BP4, lo) < -34.0 && gain(&MIX_BP4, hi) < -34.0 && gain(&MIX_BP4, mid).abs() < 1.5);
         assert!(gain(&MIX_BP2, lo) < -17.0 && gain(&MIX_BP2, hi) < -17.0 && gain(&MIX_BP2, mid).abs() < 1.5);
         assert!(gain(&MIX_NOTCH, mid) < -30.0 && gain(&MIX_NOTCH, lo).abs() < 1.0 && gain(&MIX_NOTCH, hi).abs() < 1.0);
+    }
+
+    #[test]
+    fn hard_synced_oscillators_stay_band_limited() {
+        let sr = 48_000.0;
+        let fs = 4.0 * sr;
+        for (pulse, ratio) in [(false, 2.7), (true, 1.63), (false, 0.8)] {
+            let f0 = 1046.5;
+            let (mut master, mut slave) = (Osc::default(), Osc::new(0.37));
+            let (mut d4, mut d2) = (Decimator::default(), Decimator::default());
+            let (dt1, dt2) = (f0 / fs, f0 * ratio / fs);
+            let mut tick = || {
+                let reset = (master.phase + dt1 >= 1.0).then(|| (1.0 - master.phase) / dt1);
+                master.saw(dt1);
+                if pulse { slave.pulse_sync(dt2, 0.3, reset) } else { slave.saw_sync(dt2, reset) }
+            };
+            let x: Vec<f32> = (0..8192).map(|_| { let (a, b) = (d4.down(tick(), tick()), d4.down(tick(), tick())); d2.down(a, b) }).collect();
+            assert!(x.iter().all(|v| v.is_finite() && v.abs() < 3.0));
+            let db = alias_db(&x[4096..], f0, sr);
+            assert!(db < -70.0, "pulse={pulse} ratio={ratio}: aliases at {db:.1} dB");
+        }
     }
 
     #[test]

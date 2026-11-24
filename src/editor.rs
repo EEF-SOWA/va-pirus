@@ -15,7 +15,7 @@ use nice_plug_egui::{
 };
 
 use crate::presets::PRESETS;
-use crate::{ChorusMode, FilterMode, LfoShape, LfoSync, Osc1Wave, Osc2Wave, Slope, VaPirusParams, VoiceMode};
+use crate::{ChorusMode, FilterMode, LfoShape, OscSync, LfoSync, Osc1Wave, Osc2Wave, Slope, VaPirusParams, VoiceMode};
 
 pub const PANEL_W: u32 = 1040;
 pub const PANEL_H: u32 = 612;
@@ -25,7 +25,7 @@ pub const PANEL_H: u32 = 612;
 pub const LAYOUT_PARAM_IDS: &[&str] = &[
     "chorus", "gain",
     "o1_wave", "o1_lvl", "ss_det", "ss_mix", "ss_spr",
-    "o2_wave", "o2_lvl", "o2_semi", "o2_fine", "pw", "sub_lvl", "noise",
+    "o2_wave", "o2_sync", "o2_fm", "o2_lvl", "o2_semi", "o2_fine", "pw", "sub_lvl", "noise",
     "cutoff", "f_mode", "slope", "res", "res_comp", "hpf", "drive", "key", "f_env", "vel_cut",
     "f_atk", "f_dec", "f_sus", "f_rel",
     "a_atk", "a_dec", "a_sus", "a_rel", "vel_amp",
@@ -1213,8 +1213,23 @@ fn draw_osc_section(
         hover,
     );
 
+    draw_segmented(
+        ui,
+        Rect::from_min_size(pos2(r2.left() + 38.0, r2.top()), vec2(58.0, 18.0)),
+        &params.osc2_sync,
+        setter,
+        pal,
+        "OSC",
+        "Osc 2 Sync",
+        "Hard sync: Osc 1 restarts Osc 2's cycle. Sweep Semi or Fine for the classic tearing lead.",
+        pal.osc,
+        &[("Free", OscSync::Free), ("Sync", OscSync::Sync)],
+        2,
+        hover,
+    );
+
     let k2_x = r2.left() + 104.0;
-    let k2_w = (r2.right() - k2_x) / 7.0;
+    let k2_w = (r2.right() - k2_x) / 8.0;
     let k2_rect = |i: usize| Rect::from_min_size(pos2(k2_x + i as f32 * k2_w, r2.top() + 6.0), vec2(k2_w, 86.0));
 
     draw_knob(
@@ -1277,6 +1292,25 @@ fn draw_osc_section(
     draw_knob(
         ui,
         k2_rect(3),
+        &params.osc2_fm,
+        setter,
+        pal,
+        KnobSpec {
+            section: "OSC",
+            label: "FM",
+            help: "Osc 1 modulates Osc 2's frequency: metallic, bell and growl tones.",
+            accent: pal.osc,
+            radius: 17.5,
+            bipolar: false,
+            enabled: o2_on,
+            compact_horizontal: false,
+            value_override: None,
+        },
+        hover,
+    );
+    draw_knob(
+        ui,
+        k2_rect(4),
         &params.pulse_width,
         setter,
         pal,
@@ -1295,7 +1329,7 @@ fn draw_osc_section(
     );
     draw_knob(
         ui,
-        k2_rect(4),
+        k2_rect(5),
         &params.sub_level,
         setter,
         pal,
@@ -1314,7 +1348,7 @@ fn draw_osc_section(
     );
     draw_knob(
         ui,
-        k2_rect(5),
+        k2_rect(6),
         &params.noise_level,
         setter,
         pal,
@@ -1333,7 +1367,7 @@ fn draw_osc_section(
     );
     draw_knob(
         ui,
-        k2_rect(6),
+        k2_rect(7),
         &params.drift,
         setter,
         pal,

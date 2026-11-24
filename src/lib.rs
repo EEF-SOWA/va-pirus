@@ -54,6 +54,12 @@ pub enum Slope {
 }
 
 #[derive(Enum, PartialEq, Clone, Copy)]
+pub enum OscSync {
+    Free,
+    Sync,
+}
+
+#[derive(Enum, PartialEq, Clone, Copy)]
 pub enum FilterMode {
     #[name = "LP"]
     LowPass,
@@ -125,6 +131,10 @@ pub struct VaPirusParams {
     osc2_fine: FloatParam,
     #[id = "o2_lvl"]
     osc2_level: FloatParam,
+    #[id = "o2_sync"]
+    osc2_sync: EnumParam<OscSync>,
+    #[id = "o2_fm"]
+    osc2_fm: FloatParam,
     #[id = "pw"]
     pulse_width: FloatParam,
     #[id = "sub_lvl"]
@@ -288,6 +298,8 @@ impl Default for VaPirusParams {
                 .with_unit(" st"),
             osc2_fine: linear_param("Osc2 Fine", 7.0, -100.0, 100.0, " ct"),
             osc2_level: unit_param("Osc2 Level", 0.0),
+            osc2_sync: EnumParam::new("Osc2 Sync", OscSync::Free),
+            osc2_fm: unit_param("Osc1 > Osc2 FM", 0.0),
             pulse_width: unit_param("Pulse Width", 0.5),
             sub_level: unit_param("Sub Level", 0.0),
             noise_level: unit_param("Noise Level", 0.0),
@@ -724,6 +736,9 @@ impl VaPirus {
             hpf_gg[i] = tpt_gg(hpf_hz[i], fs);
         }
         let osc2_wave = p.osc2_wave.value();
+        let osc2_sync = p.osc2_sync.value() == OscSync::Sync;
+        // Linear FM: at full depth osc1 swings osc2's frequency by +-300%
+        let osc2_fm = p.osc2_fm.value() * 3.0;
         let osc2_ratio = ((p.osc2_semi.value() as f32 + p.osc2_fine.value() / 100.0) / 12.0).exp2();
         // Levels, drive and pulse width move in a line across the block instead of stepping at its
         // start, so automating them doesn't zipper
@@ -858,6 +873,9 @@ impl VaPirus {
                 let inv_head = 1.0 / (1.0 + k);
 
                 for j in 0..os {
+                    // Where in this sample osc1 wraps, if it does: osc2's hard-sync reset point
+                    let m_phase = if osc1_wave == Osc1Wave::Supersaw { v.supersaw.phase[3] } else { v.osc1.phase };
+                    let reset = (osc2_sync && m_phase + dt1 >= 1.0).then(|| (1.0 - m_phase) / dt1);
                     let [mut l, mut r] = match osc1_wave {
                         Osc1Wave::Supersaw => v.supersaw.tick(dt1, &ss_shape[i / CONTROL_RATE]),
                         Osc1Wave::Saw => [v.osc1.saw(dt1); 2],
@@ -867,9 +885,15 @@ impl VaPirus {
                     let [o2l, o2r] = if !osc2_on {
                         [0.0; 2]
                     } else {
+                        let dt2 = if osc2_fm > 0.0 {
+                            (dt2 * (1.0 + osc2_fm * 0.5 * (l + r))).clamp(1e-6, 0.45)
+                        } else {
+                            dt2
+                        };
                         match osc2_wave {
-                            Osc2Wave::Saw => [v.osc2.saw(dt2); 2],
-                            Osc2Wave::Pulse => [v.osc2.pulse(dt2, pw); 2],
+                            Osc2Wave::Saw => [v.osc2.saw_sync(dt2, reset); 2],
+                            Osc2Wave::Pulse => [v.osc2.pulse_sync(dt2, pw, reset); 2],
+                            // The second supersaw free-runs: seven resets at once would just click
                             Osc2Wave::Supersaw => v.supersaw2.tick(dt2, &ss_shape[i / CONTROL_RATE]),
                         }
                     };
@@ -1530,6 +1554,44 @@ mod tests {
             s.render(&mut out, 0, 1, 120.0, None);
         }
         assert_eq!(s.voices[0].unwrap().drift_lpf, before, "a short split stepped the drift LPF");
+    }
+}
+
+#[cfg(test)]
+mod sync_fm {
+    use super::*;
+
+    #[test]
+    fn synced_and_fm_osc2_renders_finite_and_bounded() {
+        for wave in [Osc2Wave::Saw, Osc2Wave::Pulse, Osc2Wave::Supersaw] {
+            let mut s = VaPirus {
+                params: Arc::new(VaPirusParams {
+                    osc1_wave: EnumParam::new("Osc1 Wave", Osc1Wave::Saw),
+                    osc2_wave: EnumParam::new("Osc2 Wave", wave),
+                    osc2_level: unit_param("Osc2 Level", 1.0),
+                    osc2_sync: EnumParam::new("Osc2 Sync", OscSync::Sync),
+                    osc2_fm: unit_param("Osc1 > Osc2 FM", 1.0),
+                    osc2_semi: IntParam::new("Osc2 Semi", 19, IntRange::Linear { min: -24, max: 24 }),
+                    ..Default::default()
+                }),
+                sample_rate: 48_000.0,
+                ..Default::default()
+            };
+            s.params.cutoff.smoothed.reset(18_000.0);
+            s.params.gain.smoothed.reset(0.25);
+            s.params.hpf.smoothed.reset(20.0);
+            for (i, note) in [36u8, 60, 96, 120].into_iter().enumerate() {
+                s.voices[i] = Some(s.new_voice(None, 0, note, 1.0));
+            }
+            let n = MAX_BLOCK_SIZE * 200;
+            let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+            for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+                let mut out = [&mut l[..], &mut r[..]];
+                s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0, None);
+            }
+            assert!(l.iter().chain(&r).all(|x| x.is_finite() && x.abs() < 4.0));
+            assert!(l.iter().any(|x| x.abs() > 0.01));
+        }
     }
 }
 
