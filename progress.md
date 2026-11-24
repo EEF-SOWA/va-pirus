@@ -24,12 +24,13 @@ configuration) to see Chorus in that set.
 | Presets | `src/presets.rs`: Trance category = the 5 M5 patches, Init = defaults; Preset dropdown in the top bar (flow map moved to the help bar), popup menu, reset-then-apply via param_map gestures | 28 tests pass (preset ids/ranges, unique names); clippy clean. Not yet opened in Live |
 
 | W4 | Every ladder stage saturates (OTA sat(in - state), Mystran linearised closed form); vendor set to EON Audio | 64x reference of the same OTA model: harmonic + level error 46.7 -> 2.4 dB, self-osc level 0.5 dB off (was 12), self-osc pitch 2.3 st flat at full resonance (model property). Input soft clip keeps Drive's ceiling; preset RMS within 1 dB. CPU 16 dual-supersaw voices 7.3% -> ~9.6%. Universal bundle: pluginval 10 SUCCESS, clap-validator 36/0. Offline preset renders `target/ab/analog/w4_ladder/`. Not heard yet; Live testing paused at the user's request |
+| 4x + ADAA + CPU | Voices at 4x below 60 kHz (2x above), first-order ADAA on the ladder input clip, noise level held, LadderBank (8 lanes SoA) and branch-free supersaw | Drive 24 dB alias at 1.6 kHz: 2x -41, 4x -47, 4x+ADAA -57 dB. CPU 16 dual-supersaw voices 9.0% (was 9.6% at 2x). Preset RMS within 0.1 dB of the 2x build. Universal bundle: pluginval 10 SUCCESS, clap-validator 36/0. Renders `target/ab/os4/wav/`. Not heard yet |
 
-Tests: 29 pass (`cargo test --release --lib`). clap-validator: 36 pass, 0 fail (nice-plug 0.4.2; was 32/4 on nih-plug).
+Tests: 34 pass (`cargo test --release --lib`). clap-validator: 36 pass, 0 fail (nice-plug 0.4.2; was 32/4 on nih-plug).
 
 ## Open
 - **W4 not heard yet**: compare `target/ab/analog/w4_ladder/p_*_{old,new}.wav` (level-matched). Acid gets brighter and peaks about 4 dB higher. Revert is two commits (`Saturate every ladder stage...`, `Give the ladder input a soft ceiling again`).
-- **Next candidates** (`docs/research-analog-emulation.md`): 4x oversampling or ADAA on the stage tanh, both at a CPU cost. Decide after listening.
+- **4x / ADAA not heard yet**: `target/ab/os4/wav/p_{Acid,Lead}_{old,new}.wav` (2x build vs 4x build). ADAA covers the input clip only; the in-loop stage saturation relies on 4x.
 - **Chorus not heard yet**: compare `target/ab/pad_chorus_{off,I,II}.wav` and `lead_chorus_{off,I,II}.wav` (level-matched within 0.7 dB).
 - **W2 dropped**: supersaw HPF at f0 measured as removing only the fundamental (-3 dB), no benefit.
 - **GUI (M4)**: v3 is committed in `src/editor.rs`; `docs/gui-roadmap.md` now lists the 44-param layout. G4 (scale steps) and G5 (host pass) are open.

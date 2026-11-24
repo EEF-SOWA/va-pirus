@@ -34,7 +34,7 @@ Question: which emulation algorithms make VA Pirus sound more like analog hardwa
 | RC attack overshoot, retrigger from current level | exists | `ATTACK_TARGET`, `Adsr::gate_on` |
 | Drift (static + < 0.5 Hz wander, separate osc2) | exists | `new_voice`, `render` |
 | Bass compensation | exists | `bass_comp` in `render` |
-| 4x oversampling / ADAA | not done | CPU tradeoff; decide after listening |
+| 4x oversampling / ADAA | done 2026-11-24 | `oversampling()` in `src/lib.rs`, `InputClip` in `src/dsp.rs`. ADAA is on the input clip only (it covers one scalar nonlinearity, not the 4-stage loop) |
 
 ## Measured effect (offline, 48 kHz, `target/ab/analog/`)
 | Preset | RMS change | Peak old -> new (dBFS) |
