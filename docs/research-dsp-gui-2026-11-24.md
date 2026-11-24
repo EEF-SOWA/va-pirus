@@ -2,6 +2,8 @@
 
 질문: va-pirus의 DSP(하드 싱크, FM, BLEP, 래더 필터)와 GUI/UX(egui 에디터, 노브 제스처, DAW 동작)를 개선할 데 도움이 되는 연구는 무엇인가. 레인: web, search, community, academic, codebase, sites, local-work.
 
+다른 에이전트가 기계 판독용으로 읽을 때는 `research-dsp-gui-2026-11-24.agent.json`을 사용해라. 스키마 `va-pirus-research-v1`이고, 주장·근거·권고·충돌 해소가 구조화돼 있다.
+
 ## 답변
 
 - **DSP에서 새로 도입할 큰 알고리즘은 없다.** 4점 B-spline BLEP(`src/dsp.rs:25-30`), 리셋 지점까지 보정한 하드 싱크(`src/dsp.rs:79-121`), ZDF/TPT 래더와 Newton 보정(`src/dsp.rs:344`)은 전부 1차 문헌과 일치한다. 남은 일은 구현 추가가 아니라 **검증 보강**이다. 현재 `alias_db`(`src/dsp.rs:1398`)는 alias만 재므로 “고역을 깎아 alias 수치를 낮춘” 구현을 잡지 못한다. 하모닉 2~16의 1/n 편차를 같은 테이블에 붙여라.

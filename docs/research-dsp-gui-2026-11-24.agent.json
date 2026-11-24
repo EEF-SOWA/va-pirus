@@ -1,0 +1,210 @@
+{
+  "schema": "va-pirus-research-v1",
+  "generated": "2026-11-24",
+  "language": "en",
+  "project_root": "/Users/sungha/dev/va-pirus",
+  "repo_commit_at_report": "7956d36",
+  "human_report": "docs/research-dsp-gui-2026-11-24.md",
+  "question": "Which research improves the va-pirus virtual-analog synth in DSP (hard sync, FM, BLEP, ladder filter) and GUI/UX (egui editor, knob gestures, host behavior)?",
+
+  "summary": {
+    "headline": "No new DSP algorithm is needed. Strengthen measurement, then add a headless layout-bound test.",
+    "top_actions": [
+      "R1: add a harmonic-fidelity column beside alias_db",
+      "R2: add a headless test that fails when editor content exceeds the fixed 1040x612 panel",
+      "R3: keep BLAMP and through-zero FM on hold until measured benefit or a redesign exists"
+    ]
+  },
+
+  "findings": [
+    {
+      "id": "DSP-01",
+      "topic": "band-limited oscillators",
+      "status": "exists_in_repo",
+      "confidence": "confirmed",
+      "claim": "BLEP residual belongs only at discontinuities (saw wrap, pulse edge, sync reset). The 4-point B-spline variant is perceptually band-limited across the piano range.",
+      "repo_evidence": ["src/dsp.rs:25-30", "src/dsp.rs:45-76", "src/dsp.rs:79-121"],
+      "sources": [
+        "https://doi.org/10.1121/1.3651227",
+        "https://faustdoc.grame.fr/manual/sources/#band-limited-oscillators"
+      ],
+      "lanes": ["academic", "web", "codebase"]
+    },
+    {
+      "id": "DSP-02",
+      "topic": "alias measurement",
+      "status": "missing_in_repo",
+      "confidence": "single_source",
+      "claim": "An alias-only metric can be gamed by lowpassing the oscillator. In a local measurement, doubling dt made a 4-point BLEP read -58 dB alias while H2 fell 3.7 dB at 2 kHz and 40 dB at 8.4 kHz.",
+      "repo_evidence": ["src/dsp.rs:1398"],
+      "sources": ["../audio-rs-check/knowledge/dsp-patterns/band-limited-oscillator-harmonic-baseline.md:25-66"],
+      "lanes": ["local-work"]
+    },
+    {
+      "id": "DSP-03",
+      "topic": "hard sync",
+      "status": "exists_in_repo",
+      "confidence": "confirmed",
+      "claim": "A mid-cycle master reset is a step discontinuity and must be corrected at the reset instant. The repo calls step(dm, -2*ts) at the fractional reset offset.",
+      "repo_evidence": ["src/dsp.rs:79-121"],
+      "sources": [
+        "https://www.dafx.de/paper-archive/2001/brandt.pdf",
+        "https://faustdoc.grame.fr/manual/sources/#phase-distortion-and-hard-sync-oscillators"
+      ],
+      "lanes": ["academic", "web", "codebase"]
+    },
+    {
+      "id": "DSP-04",
+      "topic": "BLAMP for sync",
+      "status": "missing_in_repo_hold",
+      "confidence": "single_source",
+      "claim": "Hard sync also breaks the waveform slope, so a second-order BLAMP correction may help. No measured gain was found; do not replace the current BLEP on this evidence alone.",
+      "repo_evidence": ["src/dsp.rs:79-121"],
+      "sources": ["https://tonaluxblog.com/digital-oscillators-antialiasing-algorithms-polyblep-blamp/"],
+      "lanes": ["web"]
+    },
+    {
+      "id": "DSP-05",
+      "topic": "FM depth and through-zero FM",
+      "status": "design_gap",
+      "confidence": "single_source",
+      "claim": "No peer-reviewed source was found for phase-step FM with zero-crossing handling. A vendor forum describes TZFM with negative frequency, but the current BLEP and reset math assumes dt > 0; FM depth is intentionally limited so the phase step stays 0..2.",
+      "repo_evidence": ["src/lib.rs:884-891"],
+      "sources": ["https://forum.arturia.com/index.php?topic=94996.0"],
+      "lanes": ["academic", "web", "codebase"]
+    },
+    {
+      "id": "DSP-06",
+      "topic": "ZDF ladder",
+      "status": "exists_in_repo",
+      "confidence": "confirmed",
+      "claim": "TPT/ZDF structure with a linearised or one-step Newton solve matches current literature. Stage-tanh ADAA remains open; 4x oversampling is already implemented below 60 kHz.",
+      "repo_evidence": ["src/dsp.rs:331-358", "src/dsp.rs:433", "src/lib.rs:23"],
+      "sources": [
+        "https://www.dafx.de/paper-archive/2014/papers/DaFX14_41.pdf",
+        "https://csound.com/docs/manual/diode_ladder.html",
+        "research-analog-emulation.md:6-9"
+      ],
+      "lanes": ["academic", "web", "codebase", "local-work"]
+    },
+    {
+      "id": "GUI-01",
+      "topic": "repaint gating",
+      "status": "exists_in_repo",
+      "confidence": "confirmed",
+      "claim": "Idle repaint must be gated. The project requests a 33 ms repaint only while meter state is active, matching the intent of the framework repaint notifier.",
+      "repo_evidence": ["src/editor.rs:245"],
+      "sources": ["https://docs.rs/nice-plug-egui/latest/nice_plug_egui/struct.EguiEditorState.html"],
+      "lanes": ["web", "codebase"]
+    },
+    {
+      "id": "GUI-02",
+      "topic": "automation gestures",
+      "status": "exists_in_repo",
+      "confidence": "confirmed",
+      "claim": "Knob, slider and segmented controls bracket parameter changes with begin_set_parameter/end_set_parameter. A web claim that nice-plug 0.4.2 lacks these methods is wrong; code compiles and uses them.",
+      "repo_evidence": ["src/editor.rs:465", "src/editor.rs:485", "src/editor.rs:500", "src/editor.rs:502", "src/editor.rs:792", "src/editor.rs:794"],
+      "sources": ["https://github.com/free-audio/clap/blob/main/include/clap/ext/params.h"],
+      "lanes": ["codebase", "web"]
+    },
+    {
+      "id": "GUI-03",
+      "topic": "knob UX",
+      "status": "partial_in_repo",
+      "confidence": "single_source",
+      "claim": "Drag, Shift fine step and double-click reset exist. Wheel fine adjustment and right-click fine/default menu are recommended but absent.",
+      "repo_evidence": ["src/editor.rs:465-502", "src/editor.rs:2193"],
+      "sources": ["https://d-demmelmeier.com/blog/knob-ux-design/"],
+      "lanes": ["search", "codebase"]
+    },
+    {
+      "id": "GUI-04",
+      "topic": "layout bound test",
+      "status": "missing_in_repo",
+      "confidence": "single_source",
+      "claim": "The current test checks only that every parameter ID is on the panel. A headless test that fails when content exceeds the fixed 1040x612 panel would catch density regressions such as the eight-knob Osc2 row.",
+      "repo_evidence": ["src/lib.rs:1428-1440", "src/editor.rs:20-21"],
+      "sources": ["../../triads-compu/docs/evidence/ableton-load-2026-11-18.md:55-61"],
+      "lanes": ["local-work", "codebase"]
+    },
+    {
+      "id": "GUI-05",
+      "topic": "accessibility and host validation",
+      "status": "partial_in_repo",
+      "confidence": "confirmed",
+      "claim": "widget_info provides screen-reader labels on knob, slider and segmented controls. Keyboard focus traversal is unverified. G4 scale persistence and G5 host checks remain open.",
+      "repo_evidence": ["src/editor.rs:544", "src/editor.rs:689", "src/editor.rs:788", "docs/gui-roadmap.md:54-55"],
+      "sources": ["docs/gui-roadmap.md:3"],
+      "lanes": ["codebase", "local-work"]
+    }
+  ],
+
+  "recommendations": [
+    {
+      "id": "R1",
+      "priority": "high",
+      "action": "Extend the oscillator alias test with harmonic 2-16 deviation from the analytic 1/n series, using the same window and note set.",
+      "why": "Prevents an alias number from improving while oscillator harmonics are removed.",
+      "repo_target": "src/dsp.rs near alias_db:1398",
+      "effort": "small",
+      "risk": "low",
+      "depends_on": []
+    },
+    {
+      "id": "R2",
+      "priority": "high",
+      "action": "Add a headless egui test that fails when panel content exceeds 1040x612.",
+      "why": "Osc2 now has eight knobs in one row; ID coverage cannot detect clipping or overlap.",
+      "repo_target": "src/lib.rs near gui_layout_covers_all_params:1428",
+      "effort": "medium",
+      "risk": "low",
+      "depends_on": []
+    },
+    {
+      "id": "R3",
+      "priority": "low",
+      "action": "Hold BLAMP and through-zero FM redesign until a measured gain or peer-reviewed source exists.",
+      "why": "TZFM requires negative dt support, which conflicts with the current BLEP and reset assumptions.",
+      "repo_target": "src/dsp.rs:79-121, src/lib.rs:884-891",
+      "effort": "large",
+      "risk": "high",
+      "depends_on": ["R1"]
+    },
+    {
+      "id": "R4",
+      "priority": "medium",
+      "action": "Complete G4 scale persistence and G5 host checks in REAPER or Live.",
+      "why": "Remaining editor and automation risks are host-specific, not visible in unit tests.",
+      "repo_target": "docs/gui-roadmap.md:54-55",
+      "effort": "medium",
+      "risk": "medium",
+      "depends_on": []
+    }
+  ],
+
+  "conflicts": [
+    {
+      "id": "C1",
+      "claim": "nice-plug 0.4.2 exposes no begin/end parameter gesture methods",
+      "resolution": "Rejected. Project code at src/editor.rs:465-502 and 792-794 compiles with these methods. Trust codebase over web lane."
+    }
+  ],
+
+  "lane_status": {
+    "web": "ok",
+    "search": "ok",
+    "community": "partial: Reddit archive 422, no last-30-day consensus",
+    "academic": "ok: no peer-reviewed FM zero-crossing source found",
+    "codebase": "ok",
+    "sites": "ok: mostly noise, two relevant GitHub issues",
+    "local-work": "partial: local_search.py failed because rg is absent; Grep fallback used"
+  },
+
+  "not_covered": [
+    "Full text of DAFx 2020 exponential-FM DC correction paper",
+    "Peer-reviewed treatment of phase-step FM with negative frequency",
+    "Official headless layout-bound test pattern for nice-plug-egui 0.6",
+    "Direct Reddit/X/Mastodon search, browser and Threads sessions, Chinese community sources",
+    "Host listening and on-screen visual confirmation"
+  ]
+}
