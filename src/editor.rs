@@ -1202,7 +1202,7 @@ fn draw_osc_section(
         pal,
         "OSC",
         "Osc 2 Wave",
-        "Second oscillator waveform: Saw, Pulse, or a second 7-voice Supersaw.",
+        "Second oscillator waveform: Saw, Pulse, or a second 7-voice Supersaw (no hard sync).",
         pal.osc,
         &[
             ("Saw", Osc2Wave::Saw),
@@ -1213,20 +1213,23 @@ fn draw_osc_section(
         hover,
     );
 
-    draw_segmented(
-        ui,
-        Rect::from_min_size(pos2(r2.left() + 38.0, r2.top()), vec2(58.0, 18.0)),
-        &params.osc2_sync,
-        setter,
-        pal,
-        "OSC",
-        "Osc 2 Sync",
-        "Hard sync: Osc 1 restarts Osc 2's cycle. Sweep Semi or Fine for the classic tearing lead.",
-        pal.osc,
-        &[("Free", OscSync::Free), ("Sync", OscSync::Sync)],
-        2,
-        hover,
-    );
+    // Supersaw's seven lanes free-run; a sync control would do nothing
+    if o2_wave != Osc2Wave::Supersaw {
+        draw_segmented(
+            ui,
+            Rect::from_min_size(pos2(r2.left() + 38.0, r2.top()), vec2(58.0, 18.0)),
+            &params.osc2_sync,
+            setter,
+            pal,
+            "OSC",
+            "Osc 2 Sync",
+            "Hard sync: Osc 1 restarts Osc 2's cycle. Sweep Semi or Fine for the classic tearing lead.",
+            pal.osc,
+            &[("Free", OscSync::Free), ("Sync", OscSync::Sync)],
+            2,
+            hover,
+        );
+    }
 
     let k2_x = r2.left() + 104.0;
     let k2_w = (r2.right() - k2_x) / 8.0;

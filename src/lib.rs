@@ -434,7 +434,7 @@ pub struct VaPirus {
     lane_gg: [[f32; MAX_BLOCK_SIZE]; VOICE_SLOTS],
     lane_amp: [[f32; MAX_BLOCK_SIZE]; VOICE_SLOTS],
     /// Last block's value of each ramped param (NaN after reset), see `render`.
-    ramp_prev: [f32; 6],
+    ramp_prev: [f32; 7],
 }
 
 impl Default for VaPirus {
@@ -461,7 +461,7 @@ impl Default for VaPirus {
             lane_x: [[0.0; MAX_BLOCK_SIZE * MAX_OS]; VOICE_SLOTS * 2],
             lane_gg: [[0.0; MAX_BLOCK_SIZE]; VOICE_SLOTS],
             lane_amp: [[0.0; MAX_BLOCK_SIZE]; VOICE_SLOTS],
-            ramp_prev: [f32::NAN; 6],
+            ramp_prev: [f32::NAN; 7],
         }
     }
 }
@@ -527,7 +527,7 @@ impl Plugin for VaPirus {
         self.lfo_gate = 1.0;
         self.decimators = Default::default();
         self.chorus = Chorus::default();
-        self.ramp_prev = [f32::NAN; 6];
+        self.ramp_prev = [f32::NAN; 7];
         self.peak[0].store(0, Ordering::Relaxed);
         self.peak[1].store(0, Ordering::Relaxed);
     }
@@ -737,10 +737,8 @@ impl VaPirus {
         }
         let osc2_wave = p.osc2_wave.value();
         let osc2_sync = p.osc2_sync.value() == OscSync::Sync;
-        // Linear FM: at full depth osc1 swings osc2's frequency by +-300%
-        let osc2_fm = p.osc2_fm.value() * 3.0;
         let osc2_ratio = ((p.osc2_semi.value() as f32 + p.osc2_fine.value() / 100.0) / 12.0).exp2();
-        // Levels, drive and pulse width move in a line across the block instead of stepping at its
+        // Levels, FM depth, drive and pulse width move in a line across the block instead of stepping at its
         // start, so automating them doesn't zipper
         let targets = [
             p.osc1_level.value(),
@@ -749,8 +747,9 @@ impl VaPirus {
             p.noise_level.value(),
             util::db_to_gain(p.drive.value()),
             p.pulse_width.value(),
+            p.osc2_fm.value(),
         ];
-        let mut ramps = [[0.0f32; MAX_BLOCK_SIZE]; 6];
+        let mut ramps = [[0.0f32; MAX_BLOCK_SIZE]; 7];
         for ((r, prev), to) in ramps.iter_mut().zip(self.ramp_prev.iter_mut()).zip(targets) {
             let from = if prev.is_nan() { to } else { *prev };
             for (i, x) in r[..len].iter_mut().enumerate() {
@@ -758,7 +757,7 @@ impl VaPirus {
             }
             *prev = to;
         }
-        let [osc1_level, osc2_level, sub_level, noise_level, drive, pw_base] = ramps;
+        let [osc1_level, osc2_level, sub_level, noise_level, drive, pw_base, fm_depth] = ramps;
         let [osc2_on, sub_on, noise_on] =
             [osc2_level, sub_level, noise_level].map(|r| r[..len].iter().any(|&x| x != 0.0));
 
@@ -885,8 +884,9 @@ impl VaPirus {
                     let [o2l, o2r] = if !osc2_on {
                         [0.0; 2]
                     } else {
-                        let dt2 = if osc2_fm > 0.0 {
-                            (dt2 * (1.0 + osc2_fm * 0.5 * (l + r))).clamp(1e-6, 0.45)
+                        // FM depth 1 scales osc2's phase step by 0..2, so the sign never flips
+                        let dt2 = if fm_depth[i] > 0.0 {
+                            (dt2 * (1.0 + fm_depth[i] * 0.5 * (l + r))).clamp(1e-6, 0.45)
                         } else {
                             dt2
                         };
@@ -1592,6 +1592,47 @@ mod sync_fm {
             assert!(l.iter().chain(&r).all(|x| x.is_finite() && x.abs() < 4.0));
             assert!(l.iter().any(|x| x.abs() > 0.01));
         }
+    }
+
+    fn render(sync: OscSync, fm: f32) -> Vec<f32> {
+        let mut s = VaPirus {
+            params: Arc::new(VaPirusParams {
+                osc1_wave: EnumParam::new("Osc1 Wave", Osc1Wave::Saw),
+                osc2_wave: EnumParam::new("Osc2 Wave", Osc2Wave::Saw),
+                osc1_level: unit_param("Osc1 Level", 0.8),
+                osc2_level: unit_param("Osc2 Level", 1.0),
+                osc2_sync: EnumParam::new("Osc2 Sync", sync),
+                osc2_fm: unit_param("Osc1 > Osc2 FM", fm),
+                osc2_semi: IntParam::new("Osc2 Semi", 19, IntRange::Linear { min: -24, max: 24 }),
+                ..Default::default()
+            }),
+            sample_rate: 48_000.0,
+            ..Default::default()
+        };
+        s.params.cutoff.smoothed.reset(18_000.0);
+        s.params.gain.smoothed.reset(0.25);
+        s.params.hpf.smoothed.reset(20.0);
+        s.voices[0] = Some(s.new_voice(None, 0, 60, 1.0));
+        let n = MAX_BLOCK_SIZE * 200;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+            let mut out = [&mut l[..], &mut r[..]];
+            s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0, None);
+        }
+        l
+    }
+
+    #[test]
+    fn sync_and_fm_reach_the_rendered_output() {
+        let free = render(OscSync::Free, 0.0);
+        let synced = render(OscSync::Sync, 0.0);
+        let fm = render(OscSync::Free, 1.0);
+        let different = |a: &[f32], b: &[f32]| a.iter().zip(b).any(|(x, y)| (x - y).abs() > 0.01);
+        assert!(
+            different(&free, &synced),
+            "hard sync did not change the output"
+        );
+        assert!(different(&free, &fm), "FM did not change the output");
     }
 }
 
