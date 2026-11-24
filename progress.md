@@ -1,6 +1,6 @@
 # VA Pirus progress
 
-Updated 2026-11-17. Repo: github.com/eefsowa-source/va-pirus (private), last commit `45f2878`.
+Updated 2026-11-24. Repo: github.com/eefsowa-source/va-pirus (private).
 
 ## Done
 | Milestone | What | Verified by |
@@ -23,14 +23,16 @@ configuration) to see Chorus in that set.
 | W1 | Juno-style chorus, modes I/II, default Off | Unit tests + offline renders. Not yet switched on in Live |
 | Presets | `src/presets.rs`: Trance category = the 5 M5 patches, Init = defaults; Preset dropdown in the top bar (flow map moved to the help bar), popup menu, reset-then-apply via param_map gestures | 28 tests pass (preset ids/ranges, unique names); clippy clean. Not yet opened in Live |
 
-Tests: 28 pass (`cargo test --release --lib`). clap-validator: 36 pass, 0 fail (nice-plug 0.4.2; was 32/4 on nih-plug).
+| W4 | Every ladder stage saturates (OTA sat(in - state), Mystran linearised closed form); vendor set to EON Audio | 64x analog reference test: harmonic + level error 149.6 -> 4.8 dB, self-osc level 0.5 dB off (was 12). CPU 16 dual-supersaw voices 7.0% -> 8.3%. Offline preset renders `target/ab/analog/w4_ladder/`. Not heard yet; Live testing paused at the user's request |
+
+Tests: 29 pass (`cargo test --release --lib`). clap-validator: 36 pass, 0 fail (nice-plug 0.4.2; was 32/4 on nih-plug).
 
 ## Open
-- **W3 (uncommitted, in working tree)**: osc2 gets its own drift offset (`osc2_drift_ratio` in `src/lib.rs`). Waiting for the user to compare `target/ab/w3/*_old_off.wav` vs `*_new_off.wav`. Commit if liked, `git checkout src/lib.rs` if not.
+- **W4 not heard yet**: compare `target/ab/analog/w4_ladder/p_*_{old,new}.wav` (level-matched). Acid gets brighter and peaks about 5 dB higher. Revert is one commit (`Saturate every ladder stage...`).
+- **Next candidates** (`docs/research-analog-emulation.md`): 4x oversampling or ADAA on the stage tanh, both at a CPU cost. Decide after listening.
 - **Chorus not heard yet**: compare `target/ab/pad_chorus_{off,I,II}.wav` and `lead_chorus_{off,I,II}.wav` (level-matched within 0.7 dB).
 - **W2 dropped**: supersaw HPF at f0 measured as removing only the fundamental (-3 dB), no benefit.
-- **W4 deferred**: per-stage filter saturation. Single source, changes the filter sound the user likes. Decide after the GUI exists.
-- **GUI (M4)**: `src/editor.rs` (untracked) is written: knobs, vertical sliders, segmented selectors, scopes, peak meter, moods Dawn/Sunrise/VFD, layout test covers all params (18 tests pass; bundle built and installed). Not yet opened in Live and not yet matched to the v3 mockup (mockup dropped VFD, moved Drift/Amp Vel, bipolar arcs). Roadmap in `docs/gui-roadmap.md` is stale (43 params; 44 now).
+- **GUI (M4)**: v3 is committed in `src/editor.rs`; `docs/gui-roadmap.md` now lists the 44-param layout. G4 (scale steps) and G5 (host pass) are open.
 
 ## GUI direction: suggestion (not yet chosen by the user)
 Structure is settled in the roadmap: JP-8000-style labeled sections, signal-flow order, vertical sliders for envelopes, one fixed-size screen, drawn with egui shapes only (no image assets, so scaling stays sharp). What is open is color and mood.
