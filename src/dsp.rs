@@ -213,9 +213,10 @@ fn flush(x: f32) -> f32 {
 /// Small asymmetric input bias so OTA stage saturation yields subtle even harmonics.
 const OTA_BIAS: f32 = 0.08;
 
-/// 4-pole TPT ladder with IR3109-style stage-0 OTA differential saturation.
-// shortcut: OTA nonlinearity sits on stage 0 only (where the input + feedback swing is largest)
-// with linear stages 1-3, saving ~4% CPU over saturating all four stages in series.
+/// 4-pole TPT ladder with IR3109-style OTA differential saturation in every stage.
+// shortcut: T comes from a state estimate instead of a Newton solve; against a 64x analog
+// reference that misses the self-oscillation level by < 1 dB at 2x. Add a Newton step if the
+// filter ever runs without oversampling.
 #[derive(Clone, Copy, Default)]
 pub struct Ladder {
     s: [f32; 4],
@@ -223,33 +224,63 @@ pub struct Ladder {
 
 impl Ladder {
     /// `gg` from `tpt_gg`, `k` in [0, 4.2] (self-oscillates from 4). Returns (2-pole, 4-pole).
+    /// Each stage's OTA current is sat(in - state), linearised as T * (in - state) with T = sat(d)/d
+    /// estimated from the current states (Mystran's method), so the loop still solves in
+    /// closed form instead of by Newton iteration.
     pub fn tick(&mut self, x: f32, gg: f32, k: f32) -> (f32, f32) {
+        // Stage gain g*T / (1 + g*T) with T = num / den, written to cost one divide
+        let mut gs = [0.0; 4];
+        let mut c = [0.0; 4];
         let [s0, s1, s2, s3] = self.s;
-        // The 4-pole output written as gg^4 * u + (terms from the current states); 1 - gg = 1 / (1 + g)
-        let sigma = (gg * gg * gg * s0 + gg * gg * s1 + gg * s2 + s3) * (1.0 - gg);
-        let g4 = gg * gg * gg * gg;
-        // Reciprocal first, so the feedback path waits on a multiply instead of a divide
-        let den = 1.0 / (1.0 + k * g4);
-        let mut v = sat((x - k * sigma) * den);
-        // Slope <= 1 everywhere and >= 0 up to |u| <= 4.08 (feedback clamp keeps |v - s| <= 4)
-        let sat_bias = OTA_BIAS - 0.02 * OTA_BIAS * OTA_BIAS * OTA_BIAS;
+        // Differentials estimated from the current input and states: no lag, so it stays stable
+        // near Nyquist where a one-sample-old estimate diverges
+        let est = [x - k * s3 - s0 + OTA_BIAS, s0 - s1, s1 - s2, s2 - s3];
+        for i in 0..4 {
+            let (num, den) = sat_ratio(est[i]);
+            let r = 1.0 / ((1.0 - gg) * den + gg * num);
+            gs[i] = gg * num * r;
+            if i == 0 {
+                // Stage 0 bias: current = sat(d + b) - sat(b) ~ T * (d + b) - sat(b); (1 - gs) * g = gg * den * r
+                c[0] = gs[0] * OTA_BIAS - gg * den * r * SAT_BIAS;
+            }
+        }
+        // y_i = gs_i * v_i + (1 - gs_i) * s_i + c_i, chained into y3 = gp * u + sigma
+        let mut sigma = 0.0;
+        let mut gp = 1.0;
+        for i in 0..4 {
+            sigma = gs[i] * sigma + (1.0 - gs[i]) * self.s[i] + c[i];
+            gp *= gs[i];
+        }
+        let u = (x - k * sigma) / (1.0 + k * gp);
+        let mut v = u;
         let mut taps = [0.0; 4];
-        for (i, (s, tap)) in self.s.iter_mut().zip(&mut taps).enumerate() {
-            let d = if i == 0 {
-                let u = v - *s + OTA_BIAS;
-                (u - 0.02 * u * u * u) - sat_bias
-            } else {
-                v - *s
-            };
-            let w = d * gg;
-            let y = w + *s;
-            *s = y + w;
-            *tap = y;
+        for i in 0..4 {
+            let y = gs[i] * v + (1.0 - gs[i]) * self.s[i] + c[i];
+            self.s[i] = 2.0 * y - self.s[i];
+            taps[i] = y;
             v = y;
         }
         (taps[1], taps[3])
     }
 }
+
+/// sat(x) / x as (numerator, denominator): (27 + t^2) / (27 + 9 t^2) with t = x / 2, and 1 / t
+/// past the clamp, so the gain keeps falling as 2 / |x| instead of turning linear again.
+fn sat_ratio(x: f32) -> (f32, f32) {
+    let t = (0.5 * x).abs();
+    if t < 3.0 {
+        let t2 = t * t;
+        (27.0 + t2, 27.0 + 9.0 * t2)
+    } else {
+        (1.0, t)
+    }
+}
+
+/// sat(OTA_BIAS), which the biased stage subtracts so silence stays at zero.
+const SAT_BIAS: f32 = {
+    let t = 0.5 * OTA_BIAS;
+    2.0 * t * (27.0 + t * t) / (27.0 + 9.0 * t * t)
+};
 
 /// TPT one-pole, used as the 6 dB pre-filter highpass.
 #[derive(Clone, Copy, Default)]
@@ -589,7 +620,8 @@ mod tests {
         assert!(rms(tail) > 0.1, "did not self-oscillate");
         let crossings = tail.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
         let hz = crossings as f32 / 0.5;
-        assert!((hz - fc).abs() < fc * 0.1, "oscillated at {hz} Hz");
+        // Hard OTA saturation pulls a self-oscillating ladder flat; the analog reference lands 15% low
+        assert!(hz > fc * 0.8 && hz < fc * 1.02, "oscillated at {hz} Hz");
     }
 
     #[test]
@@ -738,6 +770,134 @@ mod tests {
             (c * c + s * s).sqrt() / n as f32
         };
         assert!(proj(hz * 2.0) > proj(hz) * 1e-3, "missing 2nd harmonic");
+    }
+
+    /// The ladder before 2026-11-24 (input clamp + stage-0 cubic), kept as the A/B baseline.
+    fn legacy_tick(f: &mut Ladder, x: f32, gg: f32, k: f32) -> (f32, f32) {
+        let [s0, s1, s2, s3] = f.s;
+        // The 4-pole output written as gg^4 * u + (terms from the current states); 1 - gg = 1 / (1 + g)
+        let sigma = (gg * gg * gg * s0 + gg * gg * s1 + gg * s2 + s3) * (1.0 - gg);
+        let g4 = gg * gg * gg * gg;
+        // Reciprocal first, so the feedback path waits on a multiply instead of a divide
+        let den = 1.0 / (1.0 + k * g4);
+        let mut v = sat((x - k * sigma) * den);
+        // Slope <= 1 everywhere and >= 0 up to |u| <= 4.08 (feedback clamp keeps |v - s| <= 4)
+        let sat_bias = OTA_BIAS - 0.02 * OTA_BIAS * OTA_BIAS * OTA_BIAS;
+        let mut taps = [0.0; 4];
+        for (i, (s, tap)) in f.s.iter_mut().zip(&mut taps).enumerate() {
+            let d = if i == 0 {
+                let u = v - *s + OTA_BIAS;
+                (u - 0.02 * u * u * u) - sat_bias
+            } else {
+                v - *s
+            };
+            let w = d * gg;
+            let y = w + *s;
+            *s = y + w;
+            *tap = y;
+            v = y;
+        }
+        (taps[1], taps[3])
+    }
+
+
+    /// The analog OTA ladder the digital one stands for: dy_i/dt = wc * (S(in_i - y_i)), S = 2 tanh(x/2),
+    /// with the stage-0 bias, integrated with RK2 at 64x. Returns the 4-pole output at `FS`.
+    fn analog_ladder(x: impl Fn(f64) -> f64, fc: f64, k: f64, n: usize) -> Vec<f32> {
+        let s = |v: f64| 2.0 * (0.5 * v).tanh();
+        let b = OTA_BIAS as f64;
+        let wc = 2.0 * std::f64::consts::PI * fc;
+        let sub = 64;
+        let h = 1.0 / (FS as f64 * sub as f64);
+        let deriv = |y: [f64; 4], t: f64| {
+            let u = x(t) - k * y[3];
+            [
+                wc * (s(u - y[0] + b) - s(b)),
+                wc * s(y[0] - y[1]),
+                wc * s(y[1] - y[2]),
+                wc * s(y[2] - y[3]),
+            ]
+        };
+        let mut y = [0.0f64; 4];
+        let mut out = Vec::with_capacity(n);
+        for m in 0..n {
+            for j in 0..sub {
+                let t = (m * sub + j) as f64 * h;
+                let d1 = deriv(y, t);
+                let mid = std::array::from_fn(|i| y[i] + 0.5 * h * d1[i]);
+                let d2 = deriv(mid, t + 0.5 * h);
+                for i in 0..4 {
+                    y[i] += h * d2[i];
+                }
+            }
+            out.push(y[3] as f32);
+        }
+        out
+    }
+
+    /// H1..H5 of a 220 Hz drive, in dB relative to H1 (H2..H5), over the second half of `y`.
+    fn harmonics_db(y: &[f32], hz: f32) -> [f32; 4] {
+        let y = &y[y.len() / 2..];
+        let proj = |freq: f32| {
+            let (mut c, mut s) = (0.0f64, 0.0f64);
+            for (i, &v) in y.iter().enumerate() {
+                let a = 2.0 * std::f64::consts::PI * freq as f64 * i as f64 / FS as f64;
+                c += v as f64 * a.cos();
+                s += v as f64 * a.sin();
+            }
+            (c * c + s * s).sqrt()
+        };
+        let h1 = proj(hz);
+        std::array::from_fn(|i| (20.0 * (proj(hz * (i + 2) as f32) / h1).log10()).max(-90.0) as f32)
+    }
+
+    /// Prints distortion and self-oscillation error of each ladder against the analog reference.
+    #[test]
+    fn ladder_nonlinearity_is_closer_to_analog_reference() {
+        let hz = 220.0f32;
+        let n = 96_000 / 4;
+        let (mut err_old, mut err_new) = (0.0, 0.0);
+        for &(amp, fc, k) in &[(1.0f32, 1000.0f32, 0.5f32), (2.5, 1000.0, 0.5), (2.5, 2000.0, 3.0), (6.0, 700.0, 3.4)] {
+            let x = |m: usize| amp * (2.0 * PI * hz * m as f32 / FS).sin();
+            let reference = analog_ladder(
+                |t| amp as f64 * (2.0 * std::f64::consts::PI * hz as f64 * t).sin(),
+                fc as f64,
+                k as f64,
+                n,
+            );
+            let g = tpt_gg(fc, FS);
+            let (mut a, mut b) = (Ladder::default(), Ladder::default());
+            let old: Vec<f32> = (0..n).map(|m| legacy_tick(&mut a, x(m), g, k).1).collect();
+            let new: Vec<f32> = (0..n).map(|m| b.tick(x(m), g, k).1).collect();
+            let (hr, ho, hn) = (harmonics_db(&reference, hz), harmonics_db(&old, hz), harmonics_db(&new, hz));
+            let lvl = |y: &[f32]| 20.0 * rms(&y[n / 2..]).log10();
+            let (eo, en): (f32, f32) = (
+                ho.iter().zip(&hr).map(|(a, b)| (a - b).abs()).sum::<f32>() + (lvl(&old) - lvl(&reference)).abs(),
+                hn.iter().zip(&hr).map(|(a, b)| (a - b).abs()).sum::<f32>() + (lvl(&new) - lvl(&reference)).abs(),
+            );
+            println!(
+                "amp {amp} fc {fc} k {k}: level ref {:.1} old {:.1} new {:.1} | H2-5 ref {hr:.0?} old {ho:.0?} new {hn:.0?} | err old {eo:.1} new {en:.1}",
+                lvl(&reference), lvl(&old), lvl(&new)
+            );
+            err_old += eo;
+            err_new += en;
+        }
+        // Self-oscillation level
+        let fc = 1000.0;
+        let reference = analog_ladder(|t| if t < 1.0 / FS as f64 { 1.0 } else { 0.0 }, fc, 4.2, 48_000);
+        let g = tpt_gg(fc as f32, FS);
+        let (mut a, mut b) = (Ladder::default(), Ladder::default());
+        let imp = |m: usize| if m == 0 { 1.0 } else { 0.0 };
+        let old: Vec<f32> = (0..48_000).map(|m| legacy_tick(&mut a, imp(m), g, 4.2).1).collect();
+        let new: Vec<f32> = (0..48_000).map(|m| b.tick(imp(m), g, 4.2).1).collect();
+        let tail = |y: &[f32]| 20.0 * rms(&y[24_000..]).log10();
+        let hz_of = |y: &[f32]| y[24_000..].windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32 / 0.25;
+        println!("self-osc Hz: ref {} old {} new {}", hz_of(&reference), hz_of(&old), hz_of(&new));
+        println!("self-osc RMS dB: ref {:.1} old {:.1} new {:.1}", tail(&reference), tail(&old), tail(&new));
+        println!("total err old {err_old:.1} new {err_new:.1}");
+        assert!(err_new < err_old * 0.2);
+        assert!((hz_of(&new) / hz_of(&reference) - 1.0).abs() < 0.05);
+        assert!((tail(&new) - tail(&reference)).abs() < 1.5);
     }
 
     #[test]
