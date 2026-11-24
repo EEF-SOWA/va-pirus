@@ -817,6 +817,7 @@ impl VaPirus {
                 let k = res[i] * 4.2;
                 // The ladder's passband drops to 1 / (1 + k); input gain buys it back
                 let in_gain = drive[i] * (1.0 + bass_comp * k);
+                let inv_head = 1.0 / (1.0 + k);
 
                 for j in 0..OS {
                     let [mut l, mut r] = match osc1_wave {
@@ -845,9 +846,9 @@ impl VaPirus {
                     r = r * osc1_level[i] + o2r * osc2_level[i] + center;
 
                     let n = i * OS + j;
-                    self.lane_x[slot * 2][n] = v.hpf[0].hp(l, hpf_gg[i]) * in_gain;
+                    self.lane_x[slot * 2][n] = input_clip(v.hpf[0].hp(l, hpf_gg[i]) * in_gain, 1.0 + k, inv_head);
                     if !mono {
-                        self.lane_x[slot * 2 + 1][n] = v.hpf[1].hp(r, hpf_gg[i]) * in_gain;
+                        self.lane_x[slot * 2 + 1][n] = input_clip(v.hpf[1].hp(r, hpf_gg[i]) * in_gain, 1.0 + k, inv_head);
                     }
                 }
             }

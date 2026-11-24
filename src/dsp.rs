@@ -227,6 +227,8 @@ impl Ladder {
     /// Each stage's OTA current is sat(in - state), linearised as T * (in - state) with T = sat(d)/d
     /// estimated from the current states (Mystran's method), so the loop still solves in
     /// closed form instead of by Newton iteration.
+    /// Feed it through `input_clip` first; that sits in the oscillator loop, off this loop's
+    /// critical path, where it cost ~1.5% of a core.
     pub fn tick(&mut self, x: f32, gg: f32, k: f32) -> (f32, f32) {
         // Stage gain g*T / (1 + g*T) with T = num / den, written to cost one divide
         let mut gs = [0.0; 4];
@@ -267,13 +269,19 @@ impl Ladder {
 /// sat(x) / x as (numerator, denominator): (27 + t^2) / (27 + 9 t^2) with t = x / 2, and 1 / t
 /// past the clamp, so the gain keeps falling as 2 / |x| instead of turning linear again.
 fn sat_ratio(x: f32) -> (f32, f32) {
-    let t = (0.5 * x).abs();
-    if t < 3.0 {
-        let t2 = t * t;
-        (27.0 + t2, 27.0 + 9.0 * t2)
-    } else {
-        (1.0, t)
-    }
+    // Branchless: past t = 3 the denominator grows by t / 3, which turns 36 / 108 into 1 / t
+    let t = 0.5 * x.abs();
+    let tc = t.min(3.0);
+    let t2 = tc * tc;
+    (27.0 + t2, (27.0 + 9.0 * t2) * (t * (1.0 / 3.0)).max(1.0))
+}
+
+/// The ladder's input stage: clips before the feedback sum, so Drive has a ceiling but the
+/// resonance doesn't. Headroom grows with `head` = 1 + k, the passband loss Bass Comp makes up.
+/// Cubic with unity slope at 0 and a ceiling of 2 at |x| = 3, so no divide.
+pub fn input_clip(x: f32, head: f32, inv_head: f32) -> f32 {
+    let c = (x * inv_head).clamp(-3.0, 3.0);
+    (c - c * c * c * (1.0 / 27.0)) * head
 }
 
 /// sat(OTA_BIAS), which the biased stage subtracts so silence stays at zero.
@@ -810,7 +818,7 @@ mod tests {
         let sub = 64;
         let h = 1.0 / (FS as f64 * sub as f64);
         let deriv = |y: [f64; 4], t: f64| {
-            let u = x(t) - k * y[3];
+            let u = input_clip(x(t) as f32, (1.0 + k) as f32, (1.0 / (1.0 + k)) as f32) as f64 - k * y[3];
             [
                 wc * (s(u - y[0] + b) - s(b)),
                 wc * s(y[0] - y[1]),
@@ -868,7 +876,7 @@ mod tests {
             let g = tpt_gg(fc, FS);
             let (mut a, mut b) = (Ladder::default(), Ladder::default());
             let old: Vec<f32> = (0..n).map(|m| legacy_tick(&mut a, x(m), g, k).1).collect();
-            let new: Vec<f32> = (0..n).map(|m| b.tick(x(m), g, k).1).collect();
+            let new: Vec<f32> = (0..n).map(|m| b.tick(input_clip(x(m), 1.0 + k, 1.0 / (1.0 + k)), g, k).1).collect();
             let (hr, ho, hn) = (harmonics_db(&reference, hz), harmonics_db(&old, hz), harmonics_db(&new, hz));
             let lvl = |y: &[f32]| 20.0 * rms(&y[n / 2..]).log10();
             let (eo, en): (f32, f32) = (
@@ -898,6 +906,20 @@ mod tests {
         assert!(err_new < err_old * 0.2);
         assert!((hz_of(&new) / hz_of(&reference) - 1.0).abs() < 0.05);
         assert!((tail(&new) - tail(&reference)).abs() < 1.5);
+    }
+
+    #[test]
+    fn drive_keeps_an_output_ceiling() {
+        let g = tpt_gg(8000.0, FS);
+        for amp in [1.0f32, 4.0, 16.0, 50.0] {
+            let (mut a, mut b, mut o1, mut o2) = (Ladder::default(), Ladder::default(), Osc::default(), Osc::default());
+            let (mut pa, mut pb) = (0.0f32, 0.0f32);
+            for _ in 0..48_000 {
+                pa = pa.max(legacy_tick(&mut a, o1.saw(110.0 / FS) * amp, g, 0.0).1.abs());
+                pb = pb.max(b.tick(input_clip(o2.saw(110.0 / FS) * amp, 1.0, 1.0), g, 0.0).1.abs());
+            }
+            assert!(pb < 2.5 && pb < pa * 1.25, "amp {amp}: peak old {pa:.2} new {pb:.2}");
+        }
     }
 
     #[test]
