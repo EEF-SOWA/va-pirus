@@ -3,7 +3,7 @@
 Question: which emulation algorithms make VA Pirus sound more like analog hardware, ranked by audible gain per CPU. Lanes: web (forums, docs, open source), academic (DAFx, JASA, TASLP), codebase. Follows `research-roland-warmth.md` (2026-11-17).
 
 ## Answer
-- **Ladder nonlinearity is the one large gap, and it is now closed.** Distributing the tanh over all four stages is what matches SPICE best (Oyama, DAFx26). Saturating only at the boundary, as the JUCE ladder does, is clearly worse. Diva's quality steps come from the ZDF solve and 4x oversampling, not from the oscillators (u-he, KVR). We use Mystran's linearised closed form, sat(d) ~ T * d with T from the current states, instead of a Newton solve. Against a 64x analog reference, the H2-H5 plus level error went from 149.6 to 4.8 dB, and the self-oscillation level went from 12 dB to 0.5 dB off. It costs +1.4% of one core for 16 supersaw voices.
+- **Ladder nonlinearity is the one large gap, and it is now closed.** Distributing the tanh over all four stages is what matches SPICE best (Oyama, DAFx26). Saturating only at the boundary, as the JUCE ladder does, is clearly worse. Diva's quality steps come from the ZDF solve and 4x oversampling, not from the oscillators (u-he, KVR). We use Mystran's linearised closed form, sat(d) ~ T * d with T from the current states, instead of a Newton solve, plus a cubic input clip before the feedback sum so Drive keeps a ceiling. The 64x reference (`analog_ladder` in the tests) integrates the same OTA equations, so it shows how accurately the 2x solve tracks that model: H2-H5 plus level error went from 46.7 to 2.4 dB, and the self-oscillation level went from 12 dB to 0.5 dB off. Whether that is closer to hardware rests on Oyama's distributed-tanh result, and nobody has listened yet. For 16 dual-supersaw voices, CPU went from 7.3% to about 9.6% of one core in the same session.
 - **Already in VA Pirus, and the sources agree:** 4-point B-spline BLEP, perceptually alias-free over the piano range (Välimäki 2012); a ZDF/TPT ladder at 2x (Huovilainen 2004 says 2x is needed); an RC attack that aims past 1 (target 1.3) and retriggers from the current level; Surge-style low-passed noise drift, with about +-5 cents per note giving the beating; bass compensation of 1 + k (DAFx 2020, Simper).
 - **Not done, because no source gives numbers:** finite saw reset time, pulse-width drift, VCA/OTA headroom, noise floor, per-voice envelope tolerance. Adding them would be guesswork.
 - **Possible next steps, at a CPU cost:** 4x oversampling, which is Diva's Great/Divine step; ADAA on the stage tanh (Holters DAFx19: at 88.2 kHz it matches plain 220.5 kHz); a Newton corrector, which Mystran says is worth less than going to 4x.
@@ -15,7 +15,7 @@ Question: which emulation algorithms make VA Pirus sound more like analog hardwa
 - Urs Heckmann: solve the 4 stages as one Newton system seeded linearly ("vectorial NR outperforms ... by a magnitude"). Diva's Draft mode uses a z^-1 feedback at 2x; Fast is an iterative ZDF at about 12-bit, 2x; Great and Divine run at 4x. https://www.kvraudio.com/forum/viewtopic.php?p=6421715, https://www.kvraudio.com/forum/viewtopic.php?p=5533288 [web; forum attribution partly unclear]
 - Mystran: tanh(x) ~ T(x) * x with T = tanh(x)/x from the state, solved in closed form, at about the cost of a linear ZDF plus one tanh per stage. He prefers 4x oversampling over adding a Heun corrector. https://www.kvraudio.com/forum/viewtopic.php?p=4925988 [web]
 - fh_va ladder.rs (GPL-3, Rust): full 4x4 Jacobian Newton, usually 2 iterations, plus a non-iterative Mystran path. Read for the method only; no code copied. https://docs.rs/crate/synfx-dsp/latest/source/src/fh_va/ladder.rs [web]
-- The analog reference also self-oscillates flat: 852 Hz for a 1000 Hz cutoff at k = 4.2. The new ladder gives 876 Hz and the old one gave 1000 Hz. A real OTA or transistor ladder pulls flat when saturated hard; trimming a hardware unit fixes this at one level only.
+- In this model, hard stage saturation pulls self-oscillation flat: the 64x reference rings at 852 Hz for a 1000 Hz cutoff at k = 4.2. The new ladder gives 876 Hz, about 2.3 semitones flat, and the old one gave 1000 Hz. This changes the played pitch when Resonance is above about 95% and the filter is used as an oscillator. No source measured this on hardware. The test `ladder_self_oscillates_at_cutoff` was widened to 0.8-1.02x of the cutoff.
 
 ### Oscillators
 - PolyBLEP orders: 2nd order is alias-free to 2.1 kHz, 4th order across the piano range, 3rd-order B-spline to 7.8 kHz (perceptual model, 44.1 kHz). Välimäki, Pekonen & Nam, JASA 2012, doi:10.1121/1.3651227 [academic]
@@ -39,13 +39,13 @@ Question: which emulation algorithms make VA Pirus sound more like analog hardwa
 ## Measured effect (offline, 48 kHz, `target/ab/analog/`)
 | Preset | RMS change | Peak old -> new (dBFS) |
 |---|---|---|
-| Acid | +1.0 dB | -12.9 -> -8.1 |
-| Bass | +1.1 dB | -9.7 -> -9.1 |
-| Lead | +0.2 dB | -6.0 -> -5.2 |
-| Pad | +0.3 dB | -12.3 -> -11.9 |
-| Pluck | +0.3 dB | -7.0 -> -6.9 |
+| Acid | +0.6 dB | -12.9 -> -9.0 |
+| Bass | +0.9 dB | -9.7 -> -9.4 |
+| Lead | +0.1 dB | -6.0 -> -5.6 |
+| Pad | +0.1 dB | -12.3 -> -12.2 |
+| Pluck | +0.2 dB | -7.0 -> -7.0 |
 
-The resonance now survives drive instead of being clamped at the input, so driven, resonant patches (Acid) get brighter and their peaks rise by about 5 dB. Level-matched WAVs are in `target/ab/analog/w4_ladder/`. Nobody has listened to them yet.
+The resonance now survives drive instead of being clamped at the input, so driven, resonant patches (Acid) get brighter and their peaks rise by about 4 dB. Level-matched WAVs are in `target/ab/analog/w4_ladder/`. Nobody has listened to them yet.
 
 ## Lane status
 | Lane | Status | Notes |

@@ -23,12 +23,12 @@ configuration) to see Chorus in that set.
 | W1 | Juno-style chorus, modes I/II, default Off | Unit tests + offline renders. Not yet switched on in Live |
 | Presets | `src/presets.rs`: Trance category = the 5 M5 patches, Init = defaults; Preset dropdown in the top bar (flow map moved to the help bar), popup menu, reset-then-apply via param_map gestures | 28 tests pass (preset ids/ranges, unique names); clippy clean. Not yet opened in Live |
 
-| W4 | Every ladder stage saturates (OTA sat(in - state), Mystran linearised closed form); vendor set to EON Audio | 64x analog reference test: harmonic + level error 149.6 -> 4.8 dB, self-osc level 0.5 dB off (was 12). CPU 16 dual-supersaw voices 7.0% -> 8.3%. Offline preset renders `target/ab/analog/w4_ladder/`. Not heard yet; Live testing paused at the user's request |
+| W4 | Every ladder stage saturates (OTA sat(in - state), Mystran linearised closed form); vendor set to EON Audio | 64x reference of the same OTA model: harmonic + level error 46.7 -> 2.4 dB, self-osc level 0.5 dB off (was 12), self-osc pitch 2.3 st flat at full resonance (model property). Input soft clip keeps Drive's ceiling; preset RMS within 1 dB. CPU 16 dual-supersaw voices 7.3% -> ~9.6%. Universal bundle: pluginval 10 SUCCESS, clap-validator 36/0. Offline preset renders `target/ab/analog/w4_ladder/`. Not heard yet; Live testing paused at the user's request |
 
 Tests: 29 pass (`cargo test --release --lib`). clap-validator: 36 pass, 0 fail (nice-plug 0.4.2; was 32/4 on nih-plug).
 
 ## Open
-- **W4 not heard yet**: compare `target/ab/analog/w4_ladder/p_*_{old,new}.wav` (level-matched). Acid gets brighter and peaks about 5 dB higher. Revert is one commit (`Saturate every ladder stage...`).
+- **W4 not heard yet**: compare `target/ab/analog/w4_ladder/p_*_{old,new}.wav` (level-matched). Acid gets brighter and peaks about 4 dB higher. Revert is two commits (`Saturate every ladder stage...`, `Give the ladder input a soft ceiling again`).
 - **Next candidates** (`docs/research-analog-emulation.md`): 4x oversampling or ADAA on the stage tanh, both at a CPU cost. Decide after listening.
 - **Chorus not heard yet**: compare `target/ab/pad_chorus_{off,I,II}.wav` and `lead_chorus_{off,I,II}.wav` (level-matched within 0.7 dB).
 - **W2 dropped**: supersaw HPF at f0 measured as removing only the fundamental (-3 dB), no benefit.
