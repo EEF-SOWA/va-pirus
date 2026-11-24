@@ -54,6 +54,17 @@ pub enum Slope {
 }
 
 #[derive(Enum, PartialEq, Clone, Copy)]
+pub enum FilterMode {
+    #[name = "LP"]
+    LowPass,
+    #[name = "BP"]
+    BandPass,
+    #[name = "HP"]
+    HighPass,
+    Notch,
+}
+
+#[derive(Enum, PartialEq, Clone, Copy)]
 pub enum LfoShape {
     Sine,
     Triangle,
@@ -131,6 +142,8 @@ pub struct VaPirusParams {
     bass_comp: FloatParam,
     #[id = "slope"]
     slope: EnumParam<Slope>,
+    #[id = "f_mode"]
+    filter_mode: EnumParam<FilterMode>,
     #[id = "drive"]
     drive: FloatParam,
     #[id = "key"]
@@ -286,6 +299,7 @@ impl Default for VaPirusParams {
                 .with_smoother(SmoothingStyle::Linear(10.0)),
             bass_comp: unit_param("Bass Comp", 0.5),
             slope: EnumParam::new("Slope", Slope::Db24),
+            filter_mode: EnumParam::new("Filter Mode", FilterMode::LowPass),
             drive: linear_param("Drive", 0.0, 0.0, 24.0, " dB"),
             key_track: unit_param("Key Track", 0.5),
             filter_env_amount: linear_param("Filter Env", 0.0, -6.0, 6.0, " oct"),
@@ -734,6 +748,16 @@ impl VaPirus {
             [osc2_level, sub_level, noise_level].map(|r| r[..len].iter().any(|&x| x != 0.0));
 
         let two_pole = p.slope.value() == Slope::Db12;
+        // Band-pass and high-pass come from the same ladder by mixing its taps; the notch has one shape
+        let mix = match (p.filter_mode.value(), two_pole) {
+            (FilterMode::LowPass, false) => &MIX_LP4,
+            (FilterMode::LowPass, true) => &MIX_LP2,
+            (FilterMode::BandPass, false) => &MIX_BP4,
+            (FilterMode::BandPass, true) => &MIX_BP2,
+            (FilterMode::HighPass, false) => &MIX_HP4,
+            (FilterMode::HighPass, true) => &MIX_HP2,
+            (FilterMode::Notch, _) => &MIX_NOTCH,
+        };
         let key_track = p.key_track.value();
         let env_amount = p.filter_env_amount.value();
         let vel_cutoff = p.vel_cutoff.value();
@@ -908,7 +932,7 @@ impl VaPirus {
                     g[l] = 0.0;
                 }
             }
-            bank.process(&mut bank_x[..len * os], &bank_gg[..len], &k[..len], os, two_pole);
+            bank.process(&mut bank_x[..len * os], &bank_gg[..len], &k[..len], os, mix);
             for (l, &lane) in chunk.iter().enumerate() {
                 for (n, x) in bank_x[..len * os].iter().enumerate() {
                     self.lane_x[lane][n] = x[l];

@@ -298,9 +298,9 @@ impl Ladder {
     #[cfg(test)]
     pub fn tick(&mut self, x: f32, gg: f32, k: f32) -> (f32, f32) {
         let mut s = self.s.map(|v| [v]);
-        let (a, b) = tick(&mut s, &[x], &[gg], k);
+        let t = tick(&mut s, &[x], &[gg], k);
         self.s = s.map(|v| v[0]);
-        (a[0], b[0])
+        (t[2][0], t[4][0])
     }
 }
 
@@ -333,15 +333,16 @@ impl LadderBank {
     }
 
     /// Runs `x.len()` oversampled samples in place: x[n][lane] is the input on entry and the
-    /// output on exit (2-pole tap if `two_pole`, else 4-pole). `os` oversampled samples share one
-    /// base-rate entry: sample n uses gg[n / os][lane] and k[n / os] (k is shared by all lanes).
+    /// output on exit, the taps [stage-0 input, y1, y2, y3, y4] weighted by `mix`. `os` oversampled
+    /// samples share one base-rate entry: sample n uses gg[n / os][lane] and k[n / os] (k is
+    /// shared by all lanes).
     pub fn process(
         &mut self,
         x: &mut [[f32; BANK]],
         gg: &[[f32; BANK]],
         k: &[f32],
         os: usize,
-        two_pole: bool,
+        mix: &[f32; 5],
     ) {
         // Samples past gg.len() * os or k.len() * os are left untouched.
         // Two 4-lane halves map cleanly onto 128-bit vectors (NEON/SSE); state stays in
@@ -352,9 +353,8 @@ impl LadderBank {
             let [glo, ghi] = halves(g);
             for xn in blk {
                 let [xlo, xhi] = halves(xn);
-                let (alo, blo) = tick(&mut lo, &xlo, &glo, kk);
-                let (ahi, bhi) = tick(&mut hi, &xhi, &ghi, kk);
-                *xn = if two_pole { join(&alo, &ahi) } else { join(&blo, &bhi) };
+                let (tlo, thi) = (tick(&mut lo, &xlo, &glo, kk), tick(&mut hi, &xhi, &ghi, kk));
+                *xn = join(&mix_taps(&tlo, mix), &mix_taps(&thi, mix));
             }
         }
         for (d, (a, b)) in self.s.iter_mut().zip(lo.iter().zip(&hi)) {
@@ -390,7 +390,7 @@ fn tick<const N: usize>(
     x: &[f32; N],
     gg: &[f32; N],
     k: f32,
-) -> ([f32; N], [f32; N]) {
+) -> [[f32; N]; 5] {
     let mut gs = [[0.0; N]; 4];
     let mut c0 = [0.0; N];
     for l in 0..N {
@@ -482,8 +482,33 @@ fn tick<const N: usize>(
             s[i][l] = 2.0 * y[i][l] - s[i][l];
         }
     }
-    (y[1], y[3])
+    let mut u = [0.0; N];
+    for l in 0..N {
+        u[l] = x[l] - k * y[3][l];
+    }
+    [u, y[0], y[1], y[2], y[3]]
 }
+
+#[inline(always)]
+fn mix_taps<const N: usize>(t: &[[f32; N]; 5], mix: &[f32; 5]) -> [f32; N] {
+    let mut out = [0.0; N];
+    for (tap, &m) in t.iter().zip(mix) {
+        for l in 0..N {
+            out[l] += tap[l] * m;
+        }
+    }
+    out
+}
+
+/// Tap weights for `LadderBank::process` (Oberheim-style pole mixing): the stage-0 input and the
+/// four stage outputs combine into band-pass, high-pass and notch responses of the same ladder.
+pub const MIX_LP4: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 1.0];
+pub const MIX_LP2: [f32; 5] = [0.0, 0.0, 1.0, 0.0, 0.0];
+pub const MIX_BP4: [f32; 5] = [0.0, 0.0, 4.0, -8.0, 4.0];
+pub const MIX_BP2: [f32; 5] = [0.0, 2.0, -2.0, 0.0, 0.0];
+pub const MIX_HP4: [f32; 5] = [1.0, -4.0, 6.0, -4.0, 1.0];
+pub const MIX_HP2: [f32; 5] = [1.0, -2.0, 1.0, 0.0, 0.0];
+pub const MIX_NOTCH: [f32; 5] = [1.0, -2.0, 2.0, 0.0, 0.0];
 
 /// Newton steps after the linearised predictor.
 const NEWTON: usize = 1;
@@ -1247,7 +1272,7 @@ mod tests {
             let mut bank = LadderBank::default();
             let mut xb = x.clone();
             for (c, blk) in xb.chunks_mut(64 * os).enumerate() {
-                bank.process(blk, &gg[c * 64..], &k[c * 64..], os, two_pole);
+                bank.process(blk, &gg[c * 64..], &k[c * 64..], os, if two_pole { &MIX_LP2 } else { &MIX_LP4 });
             }
             for (m, (xs, ys)) in x.iter().zip(&xb).enumerate() {
                 for (l, lad) in ls.iter_mut().enumerate() {
@@ -1275,6 +1300,26 @@ mod tests {
             assert!(mean.abs() < 0.02, "dt {dt}: DC {mean}");
             assert_eq!(ss.phase[7], 7.0 * 0.13);
         }
+    }
+
+    #[test]
+    fn pole_mixing_gives_band_high_and_notch_responses() {
+        // Gain of a small sine at `hz` through the bank with cutoff 1 kHz, no resonance
+        let gain = |mix: &[f32; 5], hz: f32| {
+            let n = 48_000;
+            let mut x: Vec<[f32; BANK]> = (0..n).map(|i| [0.05 * (2.0 * PI * hz * i as f32 / FS).sin(); BANK]).collect();
+            let gg = vec![[tpt_gg(1000.0, FS); BANK]; n];
+            LadderBank::default().process(&mut x, &gg, &vec![0.0; n], 1, mix);
+            let y: Vec<f32> = x[n / 2..].iter().map(|v| v[3]).collect();
+            20.0 * (rms(&y) / (0.05 * 0.707)).log10()
+        };
+        let (lo, mid, hi) = (50.0, 1000.0, 16_000.0);
+        assert!(gain(&MIX_HP4, lo) < -80.0 && gain(&MIX_HP4, hi).abs() < 1.5);
+        assert!(gain(&MIX_HP2, lo) < -40.0 && gain(&MIX_HP2, hi).abs() < 1.5);
+        // 12 dB/oct each side: about -40 dB at 50 Hz and -36 dB at 16 kHz
+        assert!(gain(&MIX_BP4, lo) < -34.0 && gain(&MIX_BP4, hi) < -34.0 && gain(&MIX_BP4, mid).abs() < 1.5);
+        assert!(gain(&MIX_BP2, lo) < -17.0 && gain(&MIX_BP2, hi) < -17.0 && gain(&MIX_BP2, mid).abs() < 1.5);
+        assert!(gain(&MIX_NOTCH, mid) < -30.0 && gain(&MIX_NOTCH, lo).abs() < 1.0 && gain(&MIX_NOTCH, hi).abs() < 1.0);
     }
 
     #[test]

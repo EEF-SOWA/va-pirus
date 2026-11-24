@@ -11,7 +11,7 @@ pub struct Preset {
     pub name: &'static str,
     /// (param ID, plain value). Unlisted params fall back to their defaults.
     /// Enum indices: Osc1Wave Supersaw/Saw/Pulse, Osc2Wave Saw/Pulse/Supersaw,
-    /// Slope 24/12 dB, LfoShape Sine/Triangle/Saw/Square, VoiceMode Poly/Mono,
+    /// Slope 24/12 dB, FilterMode LP/BP/HP/Notch, LfoShape Sine/Triangle/Saw/Square, VoiceMode Poly/Mono,
     /// ChorusMode Off/I/II/I+II.
     pub values: &'static [(&'static str, f32)],
 }

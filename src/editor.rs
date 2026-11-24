@@ -15,7 +15,7 @@ use nice_plug_egui::{
 };
 
 use crate::presets::PRESETS;
-use crate::{ChorusMode, LfoShape, LfoSync, Osc1Wave, Osc2Wave, Slope, VaPirusParams, VoiceMode};
+use crate::{ChorusMode, FilterMode, LfoShape, LfoSync, Osc1Wave, Osc2Wave, Slope, VaPirusParams, VoiceMode};
 
 pub const PANEL_W: u32 = 1040;
 pub const PANEL_H: u32 = 612;
@@ -26,7 +26,7 @@ pub const LAYOUT_PARAM_IDS: &[&str] = &[
     "chorus", "gain",
     "o1_wave", "o1_lvl", "ss_det", "ss_mix", "ss_spr",
     "o2_wave", "o2_lvl", "o2_semi", "o2_fine", "pw", "sub_lvl", "noise",
-    "cutoff", "slope", "res", "res_comp", "hpf", "drive", "key", "f_env", "vel_cut",
+    "cutoff", "f_mode", "slope", "res", "res_comp", "hpf", "drive", "key", "f_env", "vel_cut",
     "f_atk", "f_dec", "f_sus", "f_rel",
     "a_atk", "a_dec", "a_sus", "a_rel", "vel_amp",
     "lfo_shp", "lfo_sync", "lfo_rate", "lfo_pit", "lfo_cut", "lfo_pwm", "lfo_amp",
@@ -1437,14 +1437,22 @@ fn draw_filter_section(
         hover,
     );
 
-    ui.painter().text(
-        pos2(cutoff_rect.center().x, body.top() + 146.0),
-        Align2::CENTER_CENTER,
-        "SLOPE",
-        FontId::proportional(11.0),
-        pal.text_2,
+    let mode_rect = Rect::from_min_size(pos2(body.left() + 4.0, body.top() + 140.0), vec2(hero_w - 8.0, 24.0));
+    draw_segmented(
+        ui,
+        mode_rect,
+        &params.filter_mode,
+        setter,
+        pal,
+        "FILTER",
+        "Mode",
+        "Filter type: LP for classic sweeps, BP for thin plucks, HP for risers, Notch for phaser-like motion.",
+        pal.filter,
+        &[("LP", FilterMode::LowPass), ("BP", FilterMode::BandPass), ("HP", FilterMode::HighPass), ("NT", FilterMode::Notch)],
+        4,
+        hover,
     );
-    let slope_rect = Rect::from_min_size(pos2(body.left() + 8.0, body.top() + 156.0), vec2(hero_w - 16.0, 30.0));
+    let slope_rect = Rect::from_min_size(pos2(body.left() + 8.0, body.top() + 168.0), vec2(hero_w - 16.0, 26.0));
     draw_segmented(
         ui,
         slope_rect,
