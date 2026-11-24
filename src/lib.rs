@@ -16,8 +16,17 @@ const NUM_VOICES: usize = 16;
 const VOICE_SLOTS: usize = NUM_VOICES + 4;
 /// Events split blocks further; params are read once per block of at most this many samples.
 const MAX_BLOCK_SIZE: usize = 64;
-/// Voices run at 2x and are summed there, then decimated once per output channel.
-const OS: usize = 2;
+/// Voices run oversampled and are summed there, then decimated once per output channel:
+/// 4x at 44.1/48 kHz and 2x above, so the ladder's saturation runs at 176 kHz or more.
+const MAX_OS: usize = 4;
+
+fn oversampling(sr: f32) -> usize {
+    if sr < 60_000.0 {
+        4
+    } else {
+        2
+    }
+}
 /// Pitch and cutoff are recomputed every this many samples.
 const CONTROL_RATE: usize = 4;
 
@@ -361,6 +370,7 @@ struct Voice {
     sub: Osc,
     noise: Rng,
     hpf: [OnePole; 2],
+    clip: [InputClip; 2],
     ladder: [Ladder; 2],
     amp_env: Adsr,
     flt_env: Adsr,
@@ -382,7 +392,8 @@ pub struct VaPirus {
     lfo_phase: f32,
     /// LFO > Amp gain after a ~1 ms smoother, so a square gate doesn't click.
     lfo_gate: f32,
-    decimators: [Decimator; 2],
+    /// Per channel: 4x -> 2x (idle at 2x oversampling), then 2x -> 1x.
+    decimators: [[Decimator; 2]; 2],
     chorus: Chorus,
     sustain: bool,
     /// Pitch bend in [-1, 1], scaled by the bend range at render time.
@@ -392,7 +403,7 @@ pub struct VaPirus {
     repaint: RepaintNotifier,
     editor_state: Arc<EguiEditorState>,
     /// Filter input per lane (voice slot * 2 + channel) at the oversampled rate, then its output.
-    lane_x: [[f32; MAX_BLOCK_SIZE * OS]; VOICE_SLOTS * 2],
+    lane_x: [[f32; MAX_BLOCK_SIZE * MAX_OS]; VOICE_SLOTS * 2],
     /// Per voice slot at the base rate: ladder coefficient and amp gain.
     lane_gg: [[f32; MAX_BLOCK_SIZE]; VOICE_SLOTS],
     lane_amp: [[f32; MAX_BLOCK_SIZE]; VOICE_SLOTS],
@@ -421,7 +432,7 @@ impl Default for VaPirus {
             peak: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
             repaint: RepaintNotifier::new(),
             editor_state: EguiEditorState::from_size(LogicalSize::new(editor::PANEL_W as f32, editor::PANEL_H as f32), 1.0),
-            lane_x: [[0.0; MAX_BLOCK_SIZE * OS]; VOICE_SLOTS * 2],
+            lane_x: [[0.0; MAX_BLOCK_SIZE * MAX_OS]; VOICE_SLOTS * 2],
             lane_gg: [[0.0; MAX_BLOCK_SIZE]; VOICE_SLOTS],
             lane_amp: [[0.0; MAX_BLOCK_SIZE]; VOICE_SLOTS],
             ramp_prev: [f32::NAN; 6],
@@ -624,7 +635,8 @@ impl VaPirus {
             return;
         }
         let sr = self.sample_rate;
-        let fs = sr * OS as f32;
+        let os = oversampling(sr);
+        let fs = sr * os as f32;
         let inv_fs = 1.0 / fs;
 
         let mut cutoff = [0.0; MAX_BLOCK_SIZE];
@@ -750,6 +762,8 @@ impl VaPirus {
         let mono = osc1_wave != Osc1Wave::Supersaw && (osc2_wave != Osc2Wave::Supersaw || !osc2_on);
         let bass_comp = p.bass_comp.value();
         let drift = p.drift.value();
+        // White noise drawn per oversampled sample spreads over a wider band; hold its in-band level at the 2x one
+        let noise_gain = (os as f32 * 0.5).sqrt();
         // Low-passed noise below 0.5 Hz on a fixed 64-sample grid, scaled to ~0.4 ct RMS (< 1 ct).
         // Scaling per `len` would jump when a MIDI event splits a block into a 1-sample piece.
         let (drift_c, drift_scale) = if drift > 0.0 {
@@ -759,7 +773,7 @@ impl VaPirus {
             (0.0, 0.0)
         };
 
-        let mut bus = [[0.0f32; MAX_BLOCK_SIZE * OS]; 2];
+        let mut bus = [[0.0f32; MAX_BLOCK_SIZE * MAX_OS]; 2];
         // Oscillators fill one filter input per lane, voice by voice. The ladders then run all
         // lanes side by side: one ladder waits on its own feedback and runs ~5x slower alone.
         let mut lanes = [0usize; VOICE_SLOTS * 2];
@@ -819,7 +833,7 @@ impl VaPirus {
                 let in_gain = drive[i] * (1.0 + bass_comp * k);
                 let inv_head = 1.0 / (1.0 + k);
 
-                for j in 0..OS {
+                for j in 0..os {
                     let [mut l, mut r] = match osc1_wave {
                         Osc1Wave::Supersaw => v.supersaw.tick(dt1, &ss_shape[i / CONTROL_RATE]),
                         Osc1Wave::Saw => [v.osc1.saw(dt1); 2],
@@ -840,21 +854,22 @@ impl VaPirus {
                         center += v.sub.pulse(dt1 * 0.5, 0.5) * sub_level[i];
                     }
                     if noise_on {
-                        center += v.noise.bipolar() * noise_level[i];
+                        center += v.noise.bipolar() * noise_level[i] * noise_gain;
                     }
                     l = l * osc1_level[i] + o2l * osc2_level[i] + center;
                     r = r * osc1_level[i] + o2r * osc2_level[i] + center;
 
-                    let n = i * OS + j;
-                    self.lane_x[slot * 2][n] = input_clip(v.hpf[0].hp(l, hpf_gg[i]) * in_gain, 1.0 + k, inv_head);
+                    let n = i * os + j;
+                    self.lane_x[slot * 2][n] = v.clip[0].tick(v.hpf[0].hp(l, hpf_gg[i]) * in_gain, 1.0 + k, inv_head);
                     if !mono {
-                        self.lane_x[slot * 2 + 1][n] = input_clip(v.hpf[1].hp(r, hpf_gg[i]) * in_gain, 1.0 + k, inv_head);
+                        self.lane_x[slot * 2 + 1][n] = v.clip[1].tick(v.hpf[1].hp(r, hpf_gg[i]) * in_gain, 1.0 + k, inv_head);
                     }
                 }
             }
             if mono {
                 // Keeps the idle filter in step, so switching to a supersaw can't pop
                 v.hpf[1] = v.hpf[0];
+                v.clip[1] = v.clip[0];
             }
             lanes[n_lanes] = slot * 2;
             ladders[n_lanes] = v.ladder[0];
@@ -866,27 +881,50 @@ impl VaPirus {
             }
         }
 
-        for (i, &r_val) in res.iter().enumerate().take(len) {
-            let k = r_val * 4.2;
-            for n in i * OS..(i + 1) * OS {
-                for (l, &lane) in lanes[..n_lanes].iter().enumerate() {
-                    let (lp2, lp4) = ladders[l].tick(self.lane_x[lane][n], self.lane_gg[lane / 2][i], k);
-                    self.lane_x[lane][n] = if two_pole { lp2 } else { lp4 };
+        // Ladders run BANK lanes at a time in structure-of-arrays form so they vectorise
+        let mut k = [0.0; MAX_BLOCK_SIZE];
+        for (k, &r) in k.iter_mut().zip(&res).take(len) {
+            *k = r * 4.2;
+        }
+        let mut bank_x = [[0.0f32; BANK]; MAX_BLOCK_SIZE * MAX_OS];
+        let mut bank_gg = [[0.0f32; BANK]; MAX_BLOCK_SIZE];
+        for (group, chunk) in lanes[..n_lanes].chunks(BANK).enumerate() {
+            let mut bank = LadderBank::default();
+            for (l, &lane) in chunk.iter().enumerate() {
+                bank.set_lane(l, &ladders[group * BANK + l]);
+                for (n, x) in bank_x[..len * os].iter_mut().enumerate() {
+                    x[l] = self.lane_x[lane][n];
+                }
+                for (i, g) in bank_gg[..len].iter_mut().enumerate() {
+                    g[l] = self.lane_gg[lane / 2][i];
                 }
             }
-        }
-        for (l, &lane) in lanes[..n_lanes].iter().enumerate() {
-            if let Some(v) = self.voices[lane / 2].as_mut() {
-                v.ladder[lane % 2] = ladders[l];
-                if mono {
-                    v.ladder[1] = ladders[l];
+            // Lanes past the chunk keep zero input and gg = 0, so they stay at zero
+            for l in chunk.len()..BANK {
+                for x in bank_x[..len * os].iter_mut() {
+                    x[l] = 0.0;
+                }
+                for g in bank_gg[..len].iter_mut() {
+                    g[l] = 0.0;
+                }
+            }
+            bank.process(&mut bank_x[..len * os], &bank_gg[..len], &k[..len], os, two_pole);
+            for (l, &lane) in chunk.iter().enumerate() {
+                for (n, x) in bank_x[..len * os].iter().enumerate() {
+                    self.lane_x[lane][n] = x[l];
+                }
+                if let Some(v) = self.voices[lane / 2].as_mut() {
+                    v.ladder[lane % 2] = bank.lane(l);
+                    if mono {
+                        v.ladder[1] = v.ladder[0];
+                    }
                 }
             }
         }
         for &lane in &lanes[..n_lanes] {
             let (x, amp) = (&self.lane_x[lane], &self.lane_amp[lane / 2]);
-            for n in 0..len * OS {
-                let y = x[n] * amp[n / OS];
+            for n in 0..len * os {
+                let y = x[n] * amp[n / os];
                 if mono {
                     bus[0][n] += y;
                     bus[1][n] += y;
@@ -911,7 +949,12 @@ impl VaPirus {
         for i in 0..len {
             let mut y = [0.0; 2];
             for (c, y) in y.iter_mut().enumerate() {
-                *y = self.decimators[c].down(bus[c][i * OS], bus[c][i * OS + 1]);
+                let (b, [d4, d2]) = (&bus[c][i * os..], &mut self.decimators[c]);
+                *y = if os == 4 {
+                    d2.down(d4.down(b[0], b[1]), d4.down(b[2], b[3]))
+                } else {
+                    d2.down(b[0], b[1])
+                };
             }
             let y = self.chorus.process(y, &chorus_c);
             for c in 0..2 {
@@ -938,8 +981,8 @@ impl VaPirus {
         let glide = self.params.glide.value() > 0.0;
         let rng = &mut self.rng;
         let (mut supersaw, mut supersaw2) = (Supersaw::default(), Supersaw::default());
-        // Random phases, or the 7 saws start aligned and sweep through a flanged "zip"
-        for p in supersaw.phase.iter_mut().chain(supersaw2.phase.iter_mut()) {
+        // Random phases, or the 7 saws start aligned and sweep through a flanged "zip" (slot 7 is padding)
+        for p in supersaw.phase[..7].iter_mut().chain(supersaw2.phase[..7].iter_mut()) {
             *p = rng.next();
         }
         let mut amp_env = Adsr::default();
@@ -969,6 +1012,7 @@ impl VaPirus {
             sub: Osc::default(),
             noise: Rng(rng.0 | 1),
             hpf: Default::default(),
+            clip: Default::default(),
             ladder: Default::default(),
             amp_env,
             flt_env,

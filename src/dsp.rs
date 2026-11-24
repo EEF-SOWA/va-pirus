@@ -117,15 +117,19 @@ const SS_DETUNE_POLY: [f64; 12] = [
     10_028.731_289_163_4,
 ];
 
-/// Per-block supersaw settings, computed once so the per-sample loop is just multiplies.
+/// Per-block supersaw settings as structure-of-arrays padded to 8 saws, so the per-sample loop
+/// vectorises; lane 7 has ratio 0 and gain 0 so it never wraps.
 #[derive(Clone, Copy)]
 pub struct SupersawShape {
-    ratio: [f32; 7],
-    gain: [[f32; 2]; 7],
+    ratio: [f32; 8],
+    /// 2 * gain as [L0, R0, L1, R1, ..]: naive = sum(t * 2g) - sum(g), so the per-saw terms are plain products of `t`.
+    /// The BLEP path uses it too (scaling by 2 is exact, so `w * 2g` matches the reference's `2.0 * w * g`).
+    gain2: [f32; 16],
+    /// Sum of the gains per channel
+    gain_sum: [f32; 2],
 }
 
 impl SupersawShape {
-    /// `detune`, `mix` and `spread` in [0, 1].
     pub fn new(detune: f32, mix: f32, spread: f32) -> Self {
         let d = if detune <= 0.0 {
             0.0
@@ -152,44 +156,106 @@ impl SupersawShape {
                 amp * theta.sin() * std::f32::consts::SQRT_2,
             ];
         }
-        Self { ratio, gain }
+        let mut s = Self { ratio: [0.0; 8], gain2: [0.0; 16], gain_sum: [0.0; 2] };
+        for (i, (r, g)) in ratio.iter().zip(gain).enumerate() {
+            s.ratio[i] = *r;
+            s.gain2[2 * i] = 2.0 * g[0];
+            s.gain2[2 * i + 1] = 2.0 * g[1];
+            s.gain_sum[0] += g[0];
+            s.gain_sum[1] += g[1];
+        }
+        s
+    }
+
+    #[inline(always)]
+    fn dti(&self, dt: f32) -> [f32; 8] {
+        let mut dti = [0.0; 8];
+        for (d, r) in dti.iter_mut().zip(self.ratio) {
+            *d = (dt * r).min(0.45);
+        }
+        dti
     }
 }
 
 #[derive(Clone, Copy, Default)]
 pub struct Supersaw {
-    pub phase: [f32; 7],
-    /// Stereo output being built for samples m-1, m, m+1, m+2, as in `Osc`
+    /// Saw phases in [0, 1) (negative ones still work, but take the slow path every sample); index 7 is padding and stays put
+    pub phase: [f32; 8],
+    /// Stereo output being built for samples m-1, m, m+1, m+2 (the oscillator outputs one sample late)
     z: [[f32; 2]; 4],
 }
 
 impl Supersaw {
+    /// `dt` = frequency / sample rate, in (0, 0.45].
     pub fn tick(&mut self, dt: f32, shape: &SupersawShape) -> [f32; 2] {
-        let mut naive = [0.0; 2];
-        for i in 0..7 {
-            let dti = (dt * shape.ratio[i]).min(0.45);
-            let t = self.phase[i];
-            let y = 2.0 * t - 1.0;
-            naive[0] += y * shape.gain[i][0];
-            naive[1] += y * shape.gain[i][1];
-            let next = t + dti;
-            if next >= 1.0 {
-                self.phase[i] = next - 1.0;
-                for (z, w) in self.z.iter_mut().zip(blep4((1.0 - t) / dti)) {
-                    z[0] -= 2.0 * w * shape.gain[i][0];
-                    z[1] -= 2.0 * w * shape.gain[i][1];
-                }
-            } else {
-                self.phase[i] = next;
-            }
+        self.step(dt, &shape.dti(dt), shape)
+    }
+
+    #[inline(always)]
+    fn step(&mut self, dt: f32, dti: &[f32; 8], shape: &SupersawShape) -> [f32; 2] {
+        let t = self.phase;
+        let mut next = [0.0; 8];
+        let mut top = 0u32;
+        // branch-free lanes so LLVM can vectorise them
+        for i in 0..8 {
+            next[i] = t[i] + dti[i];
+            // phases are non-negative, so `next >= 1.0` is the same as its bits reaching 1.0's (integer max reduces in any order)
+            top = top.max(next[i].to_bits());
         }
-        self.z[1][0] += naive[0];
-        self.z[1][1] += naive[1];
+        if top < 1.0f32.to_bits() {
+            self.phase = next;
+        } else {
+            *self = self.wrap(dt, shape);
+        }
+        let mut p = [0.0; 16];
+        for i in 0..8 {
+            p[2 * i] = t[i] * shape.gain2[2 * i];
+            p[2 * i + 1] = t[i] * shape.gain2[2 * i + 1];
+        }
+        // fold halves with vertical adds; even lanes stay left, odd lanes right
+        let mut a = [0.0; 8];
+        for k in 0..8 {
+            a[k] = p[k] + p[k + 8];
+        }
+        let b = [a[0] + a[4], a[1] + a[5], a[2] + a[6], a[3] + a[7]];
+        let naive = [(b[0] + b[2]) - shape.gain_sum[0], (b[1] + b[3]) - shape.gain_sum[1]];
         let out = self.z[0];
-        self.z = [self.z[1], self.z[2], self.z[3], [0.0; 2]];
+        // add and shift in registers: storing z[1] and reloading it wider would stall store forwarding
+        let z1 = [self.z[1][0] + naive[0], self.z[1][1] + naive[1]];
+        self.z = [z1, self.z[2], self.z[3], [0.0; 2]];
         out
     }
+
+    /// Rare path: some saw wrapped this sample, so update the phases with the wrap and add each wrapped saw's BLEP.
+    /// Takes and returns the state by value so callers' local copies never have their address taken.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    fn wrap(mut self, dt: f32, shape: &SupersawShape) -> Self {
+        // recomputed (bit-identical) rather than passed, so the hot path never spills it to the stack
+        let dti = shape.dti(dt);
+        let t = self.phase;
+        let mut mask = 0u32;
+        for i in 0..8 {
+            let next = t[i] + dti[i];
+            let wrapped = next >= 1.0;
+            self.phase[i] = next - if wrapped { 1.0 } else { 0.0 };
+            mask |= (wrapped as u32) << i;
+        }
+        // lane 7 is padding: skip it so a caller-set phase[7] cannot inject NaN via dti = 0
+        mask &= 0x7f;
+        while mask != 0 {
+            let i = (mask.trailing_zeros() & 7) as usize;
+            mask &= mask - 1;
+            for (z, w) in self.z.iter_mut().zip(blep4((1.0 - t[i]) / dti[i])) {
+                z[0] -= w * shape.gain2[2 * i];
+                z[1] -= w * shape.gain2[2 * i + 1];
+            }
+        }
+        self
+    }
 }
+
 
 /// 2 * tanh(x / 2): unity slope at 0, so it only colors the loop once the signal gets hot.
 fn sat(x: f32) -> f32 {
@@ -227,8 +293,10 @@ impl Ladder {
     /// Each stage's OTA current is sat(in - state), linearised as T * (in - state) with T = sat(d)/d
     /// estimated from the current states (Mystran's method), so the loop still solves in
     /// closed form instead of by Newton iteration.
-    /// Feed it through `input_clip` first; that sits in the oscillator loop, off this loop's
-    /// critical path, where it cost ~1.5% of a core.
+    /// Feed it through `InputClip` first; that sits in the oscillator loop, off this loop's
+    /// critical path, where it cost ~1.5% of a core. `render` runs `LadderBank`; this scalar
+    /// form is its reference.
+    #[cfg(test)]
     pub fn tick(&mut self, x: f32, gg: f32, k: f32) -> (f32, f32) {
         // Stage gain g*T / (1 + g*T) with T = num / den, written to cost one divide
         let mut gs = [0.0; 4];
@@ -266,6 +334,142 @@ impl Ladder {
     }
 }
 
+pub const BANK: usize = 8;
+
+type Lanes = [f32; BANK];
+
+/// 8 ladders side by side, s[stage][lane], so the per-stage maths vectorises across lanes:
+/// ~2.9x faster than ticking 8 `Ladder`s interleaved, and bit-identical to them.
+#[derive(Clone, Copy, Default)]
+pub struct LadderBank {
+    s: [Lanes; 4],
+}
+
+impl LadderBank {
+    pub fn set_lane(&mut self, lane: usize, l: &Ladder) {
+        for (st, &v) in self.s.iter_mut().zip(&l.s) {
+            if let Some(d) = st.get_mut(lane) {
+                *d = v;
+            }
+        }
+    }
+
+    pub fn lane(&self, lane: usize) -> Ladder {
+        let mut l = Ladder::default();
+        for (d, st) in l.s.iter_mut().zip(&self.s) {
+            *d = st.get(lane).copied().unwrap_or(0.0);
+        }
+        l
+    }
+
+    /// Runs `x.len()` oversampled samples in place: x[n][lane] is the input on entry and the
+    /// output on exit (2-pole tap if `two_pole`, else 4-pole). `os` oversampled samples share one
+    /// base-rate entry: sample n uses gg[n / os][lane] and k[n / os] (k is shared by all lanes).
+    pub fn process(
+        &mut self,
+        x: &mut [[f32; BANK]],
+        gg: &[[f32; BANK]],
+        k: &[f32],
+        os: usize,
+        two_pole: bool,
+    ) {
+        // Samples past gg.len() * os or k.len() * os are left untouched.
+        // Two 4-lane halves map cleanly onto 128-bit vectors (NEON/SSE); state stays in
+        // registers for the block.
+        let [lo, hi] = split(&self.s);
+        let (mut lo, mut hi) = (lo, hi);
+        for (blk, (g, &kk)) in x.chunks_mut(os.max(1)).zip(gg.iter().zip(k)) {
+            let [glo, ghi] = halves(g);
+            for xn in blk {
+                let [xlo, xhi] = halves(xn);
+                let (alo, blo) = tick(&mut lo, &xlo, &glo, kk);
+                let (ahi, bhi) = tick(&mut hi, &xhi, &ghi, kk);
+                *xn = if two_pole { join(&alo, &ahi) } else { join(&blo, &bhi) };
+            }
+        }
+        for (d, (a, b)) in self.s.iter_mut().zip(lo.iter().zip(&hi)) {
+            *d = join(a, b);
+        }
+    }
+}
+
+type Half = [f32; BANK / 2];
+
+#[inline(always)]
+fn halves(v: &Lanes) -> [Half; 2] {
+    let [a, b, c, d, e, f, g, h] = *v;
+    [[a, b, c, d], [e, f, g, h]]
+}
+
+#[inline(always)]
+fn join(a: &Half, b: &Half) -> Lanes {
+    let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (*a, *b);
+    [a0, a1, a2, a3, b0, b1, b2, b3]
+}
+
+#[inline(always)]
+fn split(s: &[Lanes; 4]) -> [[Half; 4]; 2] {
+    let [s0, s1, s2, s3] = s.map(|v| halves(&v));
+    [[s0[0], s1[0], s2[0], s3[0]], [s0[1], s1[1], s2[1], s3[1]]]
+}
+
+/// Same op order as `Ladder::tick` so the result is bit-identical per lane.
+#[inline(always)]
+fn tick<const N: usize>(
+    s: &mut [[f32; N]; 4],
+    x: &[f32; N],
+    gg: &[f32; N],
+    k: f32,
+) -> ([f32; N], [f32; N]) {
+    let mut gs = [[0.0; N]; 4];
+    let mut c0 = [0.0; N];
+    for l in 0..N {
+        let (num, den) = sat_ratio(x[l] - k * s[3][l] - s[0][l] + OTA_BIAS);
+        let r = 1.0 / ((1.0 - gg[l]) * den + gg[l] * num);
+        gs[0][l] = gg[l] * num * r;
+        c0[l] = gs[0][l] * OTA_BIAS - gg[l] * den * r * SAT_BIAS;
+    }
+    for i in 1..4 {
+        for l in 0..N {
+            let (num, den) = sat_ratio(s[i - 1][l] - s[i][l]);
+            let r = 1.0 / ((1.0 - gg[l]) * den + gg[l] * num);
+            gs[i][l] = gg[l] * num * r;
+        }
+    }
+    // Stage 0 seeds sigma/gp directly: 0*x+a == a and 1*g == g exactly.
+    let mut sigma = [0.0; N];
+    let mut gp = [0.0; N];
+    for l in 0..N {
+        sigma[l] = (1.0 - gs[0][l]) * s[0][l] + c0[l];
+        gp[l] = gs[0][l];
+    }
+    for i in 1..4 {
+        for l in 0..N {
+            sigma[l] = gs[i][l] * sigma[l] + (1.0 - gs[i][l]) * s[i][l];
+            gp[l] *= gs[i][l];
+        }
+    }
+    let mut v = [0.0; N];
+    for l in 0..N {
+        v[l] = (x[l] - k * sigma[l]) / (1.0 + k * gp[l]);
+    }
+    let mut t1 = [0.0; N];
+    for i in 0..4 {
+        for l in 0..N {
+            let mut y = gs[i][l] * v[l] + (1.0 - gs[i][l]) * s[i][l];
+            if i == 0 {
+                y += c0[l];
+            }
+            s[i][l] = 2.0 * y - s[i][l];
+            v[l] = y;
+        }
+        if i == 1 {
+            t1 = v;
+        }
+    }
+    (t1, v)
+}
+
 /// sat(x) / x as (numerator, denominator): (27 + t^2) / (27 + 9 t^2) with t = x / 2, and 1 / t
 /// past the clamp, so the gain keeps falling as 2 / |x| instead of turning linear again.
 fn sat_ratio(x: f32) -> (f32, f32) {
@@ -276,12 +480,45 @@ fn sat_ratio(x: f32) -> (f32, f32) {
     (27.0 + t2, (27.0 + 9.0 * t2) * (t * (1.0 / 3.0)).max(1.0))
 }
 
+/// Cubic soft clip with unity slope at 0 and a ceiling of 2 at |c| = 3, so no divide.
+fn clip3(c: f32) -> f32 {
+    let c = c.clamp(-3.0, 3.0);
+    c - c * c * c * (1.0 / 27.0)
+}
+
+/// The static curve `InputClip` antialiases, for tests and the analog reference.
+#[cfg(test)]
+fn input_clip(x: f32, head: f32, inv_head: f32) -> f32 {
+    clip3(x * inv_head) * head
+}
+
 /// The ladder's input stage: clips before the feedback sum, so Drive has a ceiling but the
 /// resonance doesn't. Headroom grows with `head` = 1 + k, the passband loss Bass Comp makes up.
-/// Cubic with unity slope at 0 and a ceiling of 2 at |x| = 3, so no divide.
-pub fn input_clip(x: f32, head: f32, inv_head: f32) -> f32 {
-    let c = (x * inv_head).clamp(-3.0, 3.0);
-    (c - c * c * c * (1.0 / 27.0)) * head
+/// First-order antiderivative antialiasing (Parker et al., DAFx16): the output is the clip's
+/// average over the segment between the last two inputs, which removes most of the aliasing a
+/// hard-driven clip folds back. It costs half a sample of delay and -0.5 dB at 20 kHz (176 kHz+).
+#[derive(Clone, Copy, Default)]
+pub struct InputClip {
+    /// Last input, already divided by `head`
+    c1: f32,
+}
+
+impl InputClip {
+    pub fn tick(&mut self, x: f32, head: f32, inv_head: f32) -> f32 {
+        let (a, b) = (self.c1, x * inv_head);
+        self.c1 = b;
+        let y = if a.abs() <= 3.0 && b.abs() <= 3.0 {
+            // (F(b) - F(a)) / (b - a) for F = c^2/2 - c^4/108, factored so nothing cancels
+            (a + b) * (0.5 - (a * a + b * b) * (1.0 / 108.0))
+        } else if (b - a).abs() < 1e-3 {
+            clip3(0.5 * (a + b))
+        } else {
+            // Past the clamp the clip is +-2, so F continues as 2|c| - 2.25
+            let f = |c: f32| if c.abs() <= 3.0 { c * c * (0.5 - c * c * (1.0 / 108.0)) } else { 2.0 * c.abs() - 2.25 };
+            (f(b) - f(a)) / (b - a)
+        };
+        y * head
+    }
 }
 
 /// sat(OTA_BIAS), which the biased stage subtracts so silence stays at zero.
@@ -923,8 +1160,95 @@ mod tests {
     }
 
     #[test]
+    fn input_clip_adaa_matches_the_static_curve_and_stays_finite() {
+        // Slow input: the segment average equals the curve
+        let mut c = InputClip::default();
+        for i in 0..20_000 {
+            let x = 40.0 * (2.0 * PI * 5.0 * i as f32 / FS).sin();
+            let y = c.tick(x, 2.0, 0.5);
+            assert!(y.is_finite() && (y - input_clip(x, 2.0, 0.5)).abs() < 0.02, "{x}: {y}");
+        }
+        // Steps across and inside the clamp, repeated values, and both branches of the fallback
+        let mut c = InputClip::default();
+        for &x in &[0.0, 0.0, 50.0, 50.0, 50.0001, -50.0, 2.9999, 3.0001, 3.0001, -3.0, 0.5] {
+            let y = c.tick(x, 1.0, 1.0);
+            assert!(y.is_finite() && y.abs() <= 2.0 + 1e-4, "{x}: {y}");
+        }
+    }
+
+    /// Hot saw -> input clip -> open ladder -> decimate to 48 kHz; worst alias under 20 kHz in dB.
+    fn driven_alias_db(os: usize, adaa: bool, f0: f32) -> f32 {
+        let sr = 48_000.0;
+        let fs = sr * os as f32;
+        let (mut o, mut clip, mut f) = (Osc::default(), InputClip::default(), Ladder::default());
+        let (mut d4, mut d2) = (Decimator::default(), Decimator::default());
+        let g = tpt_gg(18_000.0, fs);
+        let mut s = || {
+            let x = o.saw(f0 / fs) * 16.0;
+            let x = if adaa { clip.tick(x, 1.0, 1.0) } else { input_clip(x, 1.0, 1.0) };
+            f.tick(x, g, 0.0).1
+        };
+        let x: Vec<f32> = (0..8192)
+            .map(|_| if os == 4 { let (a, b) = (d4.down(s(), s()), d4.down(s(), s())); d2.down(a, b) } else { let a = s(); d2.down(a, s()) })
+            .collect();
+        alias_db(&x[4096..], f0, sr)
+    }
+
+    #[test]
+    fn oversampling_and_adaa_cut_driven_aliasing() {
+        for f0 in [1661.0, 3136.0, 4186.0] {
+            let (x2, x4, x4a) = (driven_alias_db(2, false, f0), driven_alias_db(4, false, f0), driven_alias_db(4, true, f0));
+            println!("{f0} Hz, drive 24 dB: 2x {x2:.1} dB, 4x {x4:.1} dB, 4x + ADAA {x4a:.1} dB");
+            assert!(x4 < x2 - 4.0 && x4a < x4 - 6.0);
+        }
+    }
+
+    #[test]
+    fn ladder_bank_matches_scalar_ladders() {
+        let os = 4;
+        let n = 4096;
+        let mut rng = Rng(0x1234_5678);
+        let x: Vec<[f32; BANK]> = (0..n).map(|_| std::array::from_fn(|l| rng.bipolar() * 2.0 * (l + 1) as f32)).collect();
+        let gg: Vec<[f32; BANK]> = (0..n / os).map(|j| std::array::from_fn(|l| 0.001 + 0.5 * ((j + 97 * l) % 211) as f32 / 211.0)).collect();
+        let k: Vec<f32> = (0..n / os).map(|j| 4.2 * (j % 50) as f32 / 50.0).collect();
+        for two_pole in [false, true] {
+            let mut ls = [Ladder::default(); BANK];
+            let mut bank = LadderBank::default();
+            let mut xb = x.clone();
+            for (c, blk) in xb.chunks_mut(64 * os).enumerate() {
+                bank.process(blk, &gg[c * 64..], &k[c * 64..], os, two_pole);
+            }
+            for (m, (xs, ys)) in x.iter().zip(&xb).enumerate() {
+                for (l, lad) in ls.iter_mut().enumerate() {
+                    let (a, b) = lad.tick(xs[l], gg[m / os][l], k[m / os]);
+                    assert_eq!(if two_pole { a } else { b }, ys[l]);
+                }
+            }
+            for (l, lad) in ls.iter().enumerate() {
+                assert_eq!(bank.lane(l).s, lad.s);
+            }
+        }
+    }
+
+    #[test]
+    fn supersaw_is_bounded_dc_free_and_padding_stays_silent() {
+        let shape = SupersawShape::new(0.6, 0.6, 0.8);
+        for dt in [30.0 / FS, 0.01, 0.45] {
+            let mut ss = Supersaw::default();
+            for (i, p) in ss.phase.iter_mut().enumerate() {
+                *p = i as f32 * 0.13;
+            }
+            let x: Vec<[f32; 2]> = (0..96_000).map(|_| ss.tick(dt, &shape)).collect();
+            assert!(x.iter().flatten().all(|v| v.is_finite() && v.abs() < 4.0));
+            let mean = x.iter().map(|v| v[0] + v[1]).sum::<f32>() / x.len() as f32;
+            assert!(mean.abs() < 0.02, "dt {dt}: DC {mean}");
+            assert_eq!(ss.phase[7], 7.0 * 0.13);
+        }
+    }
+
+    #[test]
     fn szabo_detune_curve_is_zero_at_zero_and_unity_at_one() {
-        assert_eq!(SupersawShape::new(0.0, 0.5, 0.5).ratio, [1.0; 7]);
+        assert_eq!(SupersawShape::new(0.0, 0.5, 0.5).ratio[..7], [1.0; 7]);
         assert!((SupersawShape::new(1.0, 0.5, 0.5).ratio[0] - (1.0 + SS_OFFSETS[0])).abs() < 1e-4);
     }
 
