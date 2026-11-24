@@ -435,7 +435,7 @@ fn pitch_to_hz(p: f32) -> f32 {
 
 impl Plugin for VaPirus {
     const NAME: &'static str = "VA Pirus";
-    const VENDOR: &'static str = "va-pirus";
+    const VENDOR: &'static str = "EON Audio";
     const URL: &'static str = "";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
