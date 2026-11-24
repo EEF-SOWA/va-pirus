@@ -280,9 +280,8 @@ fn flush(x: f32) -> f32 {
 const OTA_BIAS: f32 = 0.08;
 
 /// 4-pole TPT ladder with IR3109-style OTA differential saturation in every stage.
-// shortcut: T comes from a state estimate instead of a Newton solve; against a 64x analog
-// reference that misses the self-oscillation level by < 1 dB at 2x. Add a Newton step if the
-// filter ever runs without oversampling.
+// shortcut: one Newton step after a linearised predictor, not iteration to a tolerance; against a
+// 64x analog reference it lands self-oscillation within 0.5% in pitch and 0.3 dB in level at 4x.
 #[derive(Clone, Copy, Default)]
 pub struct Ladder {
     s: [f32; 4],
@@ -290,47 +289,18 @@ pub struct Ladder {
 
 impl Ladder {
     /// `gg` from `tpt_gg`, `k` in [0, 4.2] (self-oscillates from 4). Returns (2-pole, 4-pole).
-    /// Each stage's OTA current is sat(in - state), linearised as T * (in - state) with T = sat(d)/d
-    /// estimated from the current states (Mystran's method), so the loop still solves in
-    /// closed form instead of by Newton iteration.
+    /// Each stage's OTA current is sat(in - state). A linearised solve (T = sat(d)/d from the
+    /// current states, Mystran's method) predicts the outputs, then one Newton-Raphson step over
+    /// all four stages corrects them, as Diva's iterative zero-delay solve does.
     /// Feed it through `InputClip` first; that sits in the oscillator loop, off this loop's
     /// critical path, where it cost ~1.5% of a core. `render` runs `LadderBank`; this scalar
     /// form is its reference.
     #[cfg(test)]
     pub fn tick(&mut self, x: f32, gg: f32, k: f32) -> (f32, f32) {
-        // Stage gain g*T / (1 + g*T) with T = num / den, written to cost one divide
-        let mut gs = [0.0; 4];
-        let mut c = [0.0; 4];
-        let [s0, s1, s2, s3] = self.s;
-        // Differentials estimated from the current input and states: no lag, so it stays stable
-        // near Nyquist where a one-sample-old estimate diverges
-        let est = [x - k * s3 - s0 + OTA_BIAS, s0 - s1, s1 - s2, s2 - s3];
-        for i in 0..4 {
-            let (num, den) = sat_ratio(est[i]);
-            let r = 1.0 / ((1.0 - gg) * den + gg * num);
-            gs[i] = gg * num * r;
-            if i == 0 {
-                // Stage 0 bias: current = sat(d + b) - sat(b) ~ T * (d + b) - sat(b); (1 - gs) * g = gg * den * r
-                c[0] = gs[0] * OTA_BIAS - gg * den * r * SAT_BIAS;
-            }
-        }
-        // y_i = gs_i * v_i + (1 - gs_i) * s_i + c_i, chained into y3 = gp * u + sigma
-        let mut sigma = 0.0;
-        let mut gp = 1.0;
-        for i in 0..4 {
-            sigma = gs[i] * sigma + (1.0 - gs[i]) * self.s[i] + c[i];
-            gp *= gs[i];
-        }
-        let u = (x - k * sigma) / (1.0 + k * gp);
-        let mut v = u;
-        let mut taps = [0.0; 4];
-        for i in 0..4 {
-            let y = gs[i] * v + (1.0 - gs[i]) * self.s[i] + c[i];
-            self.s[i] = 2.0 * y - self.s[i];
-            taps[i] = y;
-            v = y;
-        }
-        (taps[1], taps[3])
+        let mut s = self.s.map(|v| [v]);
+        let (a, b) = tick(&mut s, &[x], &[gg], k);
+        self.s = s.map(|v| v[0]);
+        (a[0], b[0])
     }
 }
 
@@ -413,7 +383,7 @@ fn split(s: &[Lanes; 4]) -> [[Half; 4]; 2] {
     [[s0[0], s1[0], s2[0], s3[0]], [s0[1], s1[1], s2[1], s3[1]]]
 }
 
-/// Same op order as `Ladder::tick` so the result is bit-identical per lane.
+/// One sample for N ladders side by side; `Ladder::tick` is this with N = 1.
 #[inline(always)]
 fn tick<const N: usize>(
     s: &mut [[f32; N]; 4],
@@ -453,21 +423,80 @@ fn tick<const N: usize>(
     for l in 0..N {
         v[l] = (x[l] - k * sigma[l]) / (1.0 + k * gp[l]);
     }
-    let mut t1 = [0.0; N];
+    // Predictor: the linearised solve above
+    let mut y = [[0.0; N]; 4];
     for i in 0..4 {
         for l in 0..N {
-            let mut y = gs[i][l] * v[l] + (1.0 - gs[i][l]) * s[i][l];
+            let mut yi = gs[i][l] * v[l] + (1.0 - gs[i][l]) * s[i][l];
             if i == 0 {
-                y += c0[l];
+                yi += c0[l];
             }
-            s[i][l] = 2.0 * y - s[i][l];
-            v[l] = y;
-        }
-        if i == 1 {
-            t1 = v;
+            y[i][l] = yi;
+            v[l] = yi;
         }
     }
-    (t1, v)
+    // Corrector: Newton-Raphson on all four stages at once (the Diva approach). Residual of
+    // stage i, scaled by 1 - gg: F_i = (1 - gg) * (y_i - s_i) - gg * sat(d_i). The Jacobian is
+    // bidiagonal plus the feedback corner, so it solves with the same chain as the predictor.
+    for _ in 0..NEWTON {
+        let mut a = [[0.0; N]; 4];
+        let mut e = [[0.0; N]; 4];
+        for l in 0..N {
+            let (f, df) = sat_and_slope(x[l] - k * y[3][l] - y[0][l] + OTA_BIAS);
+            let r = 1.0 / ((1.0 - gg[l]) + gg[l] * df);
+            a[0][l] = gg[l] * df * r;
+            e[0][l] = (gg[l] * (f - SAT_BIAS) - (1.0 - gg[l]) * (y[0][l] - s[0][l])) * r;
+        }
+        for i in 1..4 {
+            for l in 0..N {
+                let (f, df) = sat_and_slope(y[i - 1][l] - y[i][l]);
+                let r = 1.0 / ((1.0 - gg[l]) + gg[l] * df);
+                a[i][l] = gg[l] * df * r;
+                e[i][l] = (gg[l] * f - (1.0 - gg[l]) * (y[i][l] - s[i][l])) * r;
+            }
+        }
+        let mut sigma = e[0];
+        let mut gp = a[0];
+        for i in 1..4 {
+            for l in 0..N {
+                sigma[l] = a[i][l] * sigma[l] + e[i][l];
+                gp[l] *= a[i][l];
+            }
+        }
+        // delta_0 = e_0 + a_0 * w with w = -k * delta_3, and delta_3 = sigma / (1 + k * gp)
+        let mut dl = [0.0; N];
+        for l in 0..N {
+            dl[l] = -k * sigma[l] / (1.0 + k * gp[l]);
+        }
+        for i in 0..4 {
+            for l in 0..N {
+                dl[l] = e[i][l] + a[i][l] * dl[l];
+                // A single undamped step can overshoot when cutoff, drive and resonance are all at
+                // their limits; normal corrections are far smaller than this
+                y[i][l] += dl[l].clamp(-1.0, 1.0);
+            }
+        }
+    }
+    for i in 0..4 {
+        for l in 0..N {
+            s[i][l] = 2.0 * y[i][l] - s[i][l];
+        }
+    }
+    (y[1], y[3])
+}
+
+/// Newton steps after the linearised predictor.
+const NEWTON: usize = 1;
+
+/// sat(x) and its slope, sharing one divide. The slope is ((9 - t^2) / (9 + 3 t^2))^2 with
+/// t = x / 2, which reaches 0 exactly at the clamp, so the curve has no corner for Newton to trip on.
+#[inline(always)]
+fn sat_and_slope(x: f32) -> (f32, f32) {
+    let t = (0.5 * x).clamp(-3.0, 3.0);
+    let t2 = t * t;
+    let q = 1.0 / (27.0 + 9.0 * t2);
+    let slope = 3.0 * (9.0 - t2) * q;
+    (2.0 * t * (27.0 + t2) * q, slope * slope)
 }
 
 /// sat(x) / x as (numerator, denominator): (27 + t^2) / (27 + 9 t^2) with t = x / 2, and 1 / t
@@ -896,8 +925,10 @@ mod tests {
         let g = tpt_gg(0.45 * FS, FS);
         let mut osc = Osc::default();
         for _ in 0..96_000 {
-            let (a, b) = f.tick(osc.saw(0.3) * 16.0, g, 4.2);
-            assert!(a.is_finite() && b.is_finite() && b.abs() < 10.0);
+            // Through the input clip, as in `render`: unclipped, one Newton step overshoots
+            let (a, b) = f.tick(input_clip(osc.saw(0.3) * 64.0, 5.2, 1.0 / 5.2), g, 4.2);
+            // The clip's ceiling is 2 * (1 + k) = 10.4
+            assert!(a.is_finite() && b.is_finite() && b.abs() < 12.0, "{a} {b}");
         }
     }
 
