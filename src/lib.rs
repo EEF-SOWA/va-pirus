@@ -1904,6 +1904,91 @@ mod tests {
             "host never saw VoiceTerminated"
         );
     }
+    /// Applies a preset the way the editor does, without a host: write each value through the
+    /// same entry point the wrappers use, then point every smoother at the result.
+    fn apply_preset(params: &VaPirusParams, preset: &presets::Preset) {
+        let map = params.param_map();
+        for &(id, plain) in preset.values {
+            let ptr = map
+                .iter()
+                .find(|(pid, _, _)| pid == id)
+                .unwrap_or_else(|| panic!("{}: unknown param {id}", preset.name))
+                .1;
+            // SAFETY: the pointers borrow `params`, alive for the whole call.
+            unsafe {
+                let normalized = ptr.preview_normalized(plain);
+                ptr._internal_set_normalized_value(normalized);
+            }
+        }
+        for (_, ptr, _) in &map {
+            // SAFETY: as above. Resetting makes the smoother jump to the value just written
+            // instead of sweeping up from zero, which is what a host does on activation.
+            unsafe { ptr._internal_update_smoother(48_000.0, true) };
+        }
+    }
+
+    /// Not a pass/fail test: renders every factory preset so the levels can be compared and the
+    /// WAVs auditioned with `python3 tools/towav.py target/ab/presets`.
+    /// `cargo test --release --lib -- --ignored --nocapture render_factory`
+    #[test]
+    #[ignore]
+    fn render_factory_presets() {
+        let dir = std::env::var("PRESET_DIR").unwrap_or_else(|_| "target/ab/presets".to_owned());
+        std::fs::create_dir_all(&dir).expect("create the render directory");
+        let sr = 48_000usize;
+        for preset in presets::PRESETS {
+            // Bass patches belong in the bottom octave; everything else is played as a chord
+            let low = preset.name.contains("Bass") || preset.name.contains("Acid");
+            let keys: &[u8] = if low { &[36] } else { &[48, 52, 55, 60] };
+            let mut s = VaPirus {
+                params: Arc::new(VaPirusParams::default()),
+                sample_rate: sr as f32,
+                ..Default::default()
+            };
+            apply_preset(&s.params, preset);
+            for &key in keys {
+                s.note_on(None, 0, key, 0.9);
+            }
+            let n = sr * 4;
+            let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+            for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+                if start == sr * 2 {
+                    for &key in keys {
+                        s.note_off(None, 0, key);
+                    }
+                }
+                let mut out = [&mut l[..], &mut r[..]];
+                s.render(&mut out, start, start + MAX_BLOCK_SIZE, 138.0, None);
+            }
+            let mut bytes = Vec::with_capacity(n * 8);
+            for (a, b) in l.iter().zip(&r) {
+                bytes.extend_from_slice(&a.to_le_bytes());
+                bytes.extend_from_slice(&b.to_le_bytes());
+            }
+            let path = format!("{dir}/{}.f32", preset.name.to_lowercase().replace(' ', "_"));
+            std::fs::write(path, bytes).expect("write the render");
+
+            let peak = l.iter().chain(&r).fold(0.0f32, |m, x| m.max(x.abs()));
+            // RMS while the patch is sounding: a pluck is silent for most of the render, so a
+            // plain average over the whole file would read as -90 dB
+            let floor = peak * 0.01;
+            let active: Vec<f32> = l.iter().chain(&r).filter(|x| x.abs() > floor).copied().collect();
+            let rms = (active.iter().map(|x| x * x).sum::<f32>() / active.len().max(1) as f32).sqrt();
+            println!(
+                "{:16} rms {:6.1} dB  peak {:6.1} dBFS  active {:3.0}%",
+                preset.name,
+                20.0 * rms.max(1e-9).log10(),
+                20.0 * peak.max(1e-9).log10(),
+                active.len() as f32 * 100.0 / (l.len() + r.len()) as f32
+            );
+            assert!(
+                l.iter().chain(&r).all(|x| x.is_finite()),
+                "{}: render is not finite",
+                preset.name
+            );
+        }
+    }
+
 }
 
 #[cfg(test)]

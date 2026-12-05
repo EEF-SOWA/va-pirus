@@ -2219,7 +2219,8 @@ fn draw_preset_menu(
     setter: &ParamSetter,
     pal: &Palette,
 ) {
-    let row_h = 17.0;
+    // 30 presets at 17px would push the popup into the top bar; 16px keeps it on the panel
+    let row_h = 16.0;
     let header_h = 15.0;
     let pad = 7.0;
     let menu_w = 190.0;
