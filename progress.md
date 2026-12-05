@@ -28,14 +28,15 @@ configuration) to see Chorus in that set.
 | Newton ladder | One Newton-Raphson step over all four stages after the linearised predictor (Diva-style iterative ZDF); scalar `Ladder` is the N = 1 case of the bank tick | 64x reference: self-osc 876 -> 856 Hz (ref 852), level 0.3 dB off. Lead nulls at -60 dB against the previous build, Acid at -27 dB. CPU 9.0% -> ~14%. Universal bundle: pluginval 10 SUCCESS, clap-validator 36/0. `target/ab/newton/wav/`. Not heard yet |
 | Filter modes | `f_mode` param (LP/BP/HP/Notch) by pole mixing of the ladder taps; Slope picks 24 or 12 dB for LP/BP/HP; selector above Slope in the FILTER card | Response test per mode; 35 tests, clippy clean, universal bundle validators pass. Default LP keeps old sessions and presets unchanged. Selector layout not yet seen on screen |
 | Sync + FM | `o2_sync` (Free/Sync): osc1 hard-syncs osc2 saw or pulse with a BLEP at the reset; `o2_fm`: osc1 linearly modulates osc2's frequency (up to +-100%, depth 1 scales the phase step by 0..2; sync applies to saw/pulse only) | Synced aliases under -70 dB at 4x (`hard_synced_oscillators_stay_band_limited`); render test finite and wiring test (`sync_and_fm_reach_the_rendered_output`); 38 tests, clippy clean, universal bundle validators pass. Controls not yet seen on screen; not heard |
+| Review fixes | CC 123/120 release or kill every voice (hosts send them on stop and panic); latency reported to the host (3 samples: 1 BLEP + 0.5/os ADAA + the decimator's allpass group delay, measured by a phase test); ladder bank scratch moved out of the per-block stack; `process()` integration tests with a host stub (routing, steal, sustain, panic CCs, VoiceTerminated); the GUI coverage test now walks the `#[id]` declarations instead of a hand-kept list; 12 new presets (17 + Init) | 48 tests, clippy clean. Presets are range- and level-checked but not yet heard |
 
-Tests: 38 pass (`cargo test --release --lib`). clap-validator: 36 pass, 0 fail (nice-plug 0.4.2; was 32/4 on nih-plug).
+Tests: 48 pass (`cargo test --release --lib`). clap-validator: 36 pass, 0 fail (nice-plug 0.4.2; was 32/4 on nih-plug).
 
 ## Open
 - **W4 + 4x not yet checked in a host** (user paused Live testing). ADAA covers the input clip only; the in-loop stage saturation relies on 4x.
 - **Chorus not heard yet**: compare `target/ab/pad_chorus_{off,I,II}.wav` and `lead_chorus_{off,I,II}.wav` (level-matched within 0.7 dB).
 - **W2 dropped**: supersaw HPF at f0 measured as removing only the fundamental (-3 dB), no benefit.
-- **GUI (M4)**: v3 is committed in `src/editor.rs`; `docs/gui-roadmap.md` now lists the 44-param layout. G4 (scale steps) and G5 (host pass) are open.
+- **GUI (M4)**: v3 is committed in `src/editor.rs`; `docs/gui-roadmap.md` now lists the 47-param layout. G4 (scale steps) and G5 (host pass) are open.
 
 ## GUI direction: suggestion (not yet chosen by the user)
 Structure is settled in the roadmap: JP-8000-style labeled sections, signal-flow order, vertical sliders for envelopes, one fixed-size screen, drawn with egui shapes only (no image assets, so scaling stays sharp). What is open is color and mood.

@@ -780,6 +780,23 @@ const HALFBAND: [f32; 8] = [
     0.945_188_9,
 ];
 
+/// Group delay at DC of one 2:1 allpass halfband stage, in output samples. Each branch is a
+/// cascade of first-order allpasses with delay `(1 - c) / (1 + c)`. One output covers two inputs
+/// and the even branch is fed the later of them, so its half-sample head start cancels its extra
+/// allpass delay and both branches arrive together at the average below.
+pub fn halfband_stage_delay() -> f32 {
+    let (mut even, mut odd) = (0.0, 0.0);
+    for (i, &c) in HALFBAND.iter().enumerate() {
+        let d = (1.0 - c) / (1.0 + c);
+        if i % 2 == 0 {
+            even += d;
+        } else {
+            odd += d;
+        }
+    }
+    (even - 0.5 + odd) * 0.5
+}
+
 /// 2x -> 1x decimator. One per output channel: voices are summed at 2x first.
 #[derive(Clone, Copy, Default)]
 pub struct Decimator {

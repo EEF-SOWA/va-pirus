@@ -1,6 +1,6 @@
 # VA Pirus GUI roadmap (M4)
 
-Status 2026-11-24: G1-G3 are built in `src/editor.rs` (GUI v3: Neon Dawn and Sunrise moods, 1040x612 panel). The synth has 47 params (added 2026-11-24: Filter Mode in the FILTER hero column above Slope; Osc2 Sync beside the OSC 2 label and an FM knob in the Osc2 row); Chorus and Gain sit in the top bar next to the factory preset dropdown. The layout test checks `LAYOUT_PARAM_IDS` against `param_map()`. G4 and G5 are not done.
+Status 2026-11-24: G1-G3 are built in `src/editor.rs` (GUI v3: Neon Dawn and Sunrise moods, 1040x612 panel). The synth has 47 params (added 2026-11-24: Filter Mode in the FILTER hero column above Slope; Osc2 Sync beside the OSC 2 label and an FM knob in the Osc2 row); Chorus and Gain sit in the top bar next to the factory preset dropdown. The layout test walks the `#[id]` declarations in `lib.rs` and requires each field to be drawn, so a control can't be dropped from a section. G4 and G5 are not done.
 
 ## Constraints
 - Stack: `nice_plug_egui` 0.6 (egui 0.37, egui-baseview 0.9) on nice-plug 0.4.2. No new GUI crate.
@@ -49,7 +49,7 @@ Section counts: TOP 2, OSC 15, FILTER 10, FILTER ENV 4, AMP ENV 4, LFO 7, PLAY 5
 | | Work | Done when |
 |---|---|---|
 | **G1 Widgets** | `src/editor.rs`: port the knob; add a vertical slider for envelopes (same gesture/reset code as the knob), a segmented enum selector and a section frame. Shift-drag for fine steps. Big knob variant for Cutoff. | Knob and selector drive a param in the standalone/Live, gestures record automation in Live, double-click resets. |
-| **G2 Layout** | The panel above with all 47 params; theme tokens in one place; Rate greys out when Sync is on. | Test: every id in `params.param_map()` (except `editor-state`) appears in the layout's id list, so a new param can't be left off the panel. |
+| **G2 Layout** | The panel above with all 47 params; theme tokens in one place; Rate greys out when Sync is on. | Test: every `#[id]` field in `lib.rs` is referenced by the drawing code, so a new param can't be left off the panel and an old one can't be dropped. |
 | **G3 Feedback** | ADSR curves and LFO shape preview drawn from param values (no audio-thread data). Output peak meter via one `Arc<AtomicF32>` written once per block. | Curves follow knob moves; meter falls to zero after release; `assert_process_allocs` still silent. |
 | **G4 Scale** | 100/125/150% selector stored in the persisted editor state. | Reopening the editor keeps the scale; text stays sharp on Retina. |
 | **G5 Host pass** | Live 12 VST3 checks. | Open/close the editor 20x without a crash; host automation moves the knobs; editor idle CPU stays near zero (repaint only on input or param change, plus the meter at ~30 fps). |

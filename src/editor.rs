@@ -20,19 +20,6 @@ use crate::{ChorusMode, FilterMode, LfoShape, OscSync, LfoSync, Osc1Wave, Osc2Wa
 pub const PANEL_W: u32 = 1040;
 pub const PANEL_H: u32 = 612;
 
-/// Every parameter ID placed on the panel; tested against VaPirusParams::param_map.
-#[cfg(test)]
-pub const LAYOUT_PARAM_IDS: &[&str] = &[
-    "chorus", "gain",
-    "o1_wave", "o1_lvl", "ss_det", "ss_mix", "ss_spr",
-    "o2_wave", "o2_sync", "o2_fm", "o2_lvl", "o2_semi", "o2_fine", "pw", "sub_lvl", "noise",
-    "cutoff", "f_mode", "slope", "res", "res_comp", "hpf", "drive", "key", "f_env", "vel_cut",
-    "f_atk", "f_dec", "f_sus", "f_rel",
-    "a_atk", "a_dec", "a_sus", "a_rel", "vel_amp",
-    "lfo_shp", "lfo_sync", "lfo_rate", "lfo_pit", "lfo_cut", "lfo_pwm", "lfo_amp",
-    "mode", "glide", "drift", "bend_rng", "mw_vib",
-];
-
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Mood {
     #[default]
@@ -2328,3 +2315,49 @@ fn draw_preset_menu(
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every parameter the struct declares has to be referenced by the drawing code. The old
+    /// hand-written ID list only proved that the list matched `param_map`, so deleting a knob
+    /// from a section still passed; this walks the declarations in `lib.rs` instead and looks for
+    /// the field in the drawing code below.
+    #[test]
+    fn every_param_reaches_the_panel() {
+        let lib = include_str!("lib.rs");
+        let editor = include_str!("editor.rs");
+        let mut ids = Vec::new();
+        let mut lines = lib.lines();
+        while let Some(line) = lines.next() {
+            let Some(rest) = line.trim().strip_prefix("#[id = \"") else {
+                continue;
+            };
+            let Some((id, _)) = rest.split_once('"') else {
+                continue;
+            };
+            // The field name is on the next line: `    cutoff: FloatParam,`
+            let field = lines
+                .next()
+                .and_then(|l| l.trim().split_once(':'))
+                .map(|(field, _)| field.trim().to_owned())
+                .unwrap_or_default();
+            ids.push((id.to_owned(), field));
+        }
+
+        let params = VaPirusParams::default();
+        assert_eq!(
+            ids.len(),
+            params.param_map().len(),
+            "the id parser lost sync with lib.rs"
+        );
+        for (id, field) in ids {
+            assert!(!field.is_empty(), "{id}: no field name after the id attribute");
+            assert!(
+                editor.contains(&format!("params.{field}")),
+                "{id}: `{field}` is declared but never drawn"
+            );
+        }
+    }
+}

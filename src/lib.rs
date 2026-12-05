@@ -27,6 +27,19 @@ fn oversampling(sr: f32) -> usize {
         2
     }
 }
+
+/// Delay the voice path adds to the host's timeline, in samples: the BLEP oscillators output one
+/// sample late, the antiderivative clip averages half an oversampled sample, and the decimator's
+/// allpass halfband adds `halfband_stage_delay` per stage (two stages at 4x, one at 2x, the first
+/// of which counts half in base-rate samples). Rounded, because the group delay is frequency
+/// dependent and a host can only compensate whole samples.
+fn latency_samples(sr: f32) -> u32 {
+    let os = oversampling(sr);
+    let stage = halfband_stage_delay();
+    let decimator = if os == 4 { stage * 1.5 } else { stage };
+    (1.0 + 0.5 / os as f32 + decimator).round() as u32
+}
+
 /// Pitch and cutoff are recomputed every this many samples.
 const CONTROL_RATE: usize = 4;
 
@@ -433,6 +446,10 @@ pub struct VaPirus {
     /// Per voice slot at the base rate: ladder coefficient and amp gain.
     lane_gg: [[f32; MAX_BLOCK_SIZE]; VOICE_SLOTS],
     lane_amp: [[f32; MAX_BLOCK_SIZE]; VOICE_SLOTS],
+    /// Scratch for the ladder bank, kept here so a block doesn't zero 10 KB of stack each call.
+    /// Only the padding lanes need clearing, see `render`.
+    bank_x: [[f32; BANK]; MAX_BLOCK_SIZE * MAX_OS],
+    bank_gg: [[f32; BANK]; MAX_BLOCK_SIZE],
     /// Last block's value of each ramped param (NaN after reset), see `render`.
     ramp_prev: [f32; 7],
 }
@@ -461,6 +478,8 @@ impl Default for VaPirus {
             lane_x: [[0.0; MAX_BLOCK_SIZE * MAX_OS]; VOICE_SLOTS * 2],
             lane_gg: [[0.0; MAX_BLOCK_SIZE]; VOICE_SLOTS],
             lane_amp: [[0.0; MAX_BLOCK_SIZE]; VOICE_SLOTS],
+            bank_x: [[0.0; BANK]; MAX_BLOCK_SIZE * MAX_OS],
+            bank_gg: [[0.0; BANK]; MAX_BLOCK_SIZE],
             ramp_prev: [f32::NAN; 7],
         }
     }
@@ -508,9 +527,12 @@ impl Plugin for VaPirus {
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        _context: &mut impl ActivateContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         self.sample_rate = buffer_config.sample_rate;
+        // Oversampling and the BLEP oscillators delay the output; tell the host so it lines the
+        // notes up with the grid instead of leaving them a sample or two late.
+        context.set_latency_samples(latency_samples(self.sample_rate));
         true
     }
 
@@ -601,10 +623,16 @@ impl Plugin for VaPirus {
                                 channel.number().unwrap_or(0),
                                 key.number().unwrap_or(0),
                             ),
-                            NoteEvent::MidiCC { cc: 1, value, .. } => self.mod_wheel = value,
-                            NoteEvent::MidiCC { cc: 64, value, .. } => {
-                                self.set_sustain(value >= 0.5)
-                            }
+                            NoteEvent::MidiCC { cc, value, .. } => match cc {
+                                1 => self.mod_wheel = value,
+                                64 => self.set_sustain(value >= 0.5),
+                                // Sent on stop, by a panic button, and when a controller is
+                                // unplugged. The wrappers pass them through as plain CCs, so
+                                // without these arms the voices ring on until their release ends.
+                                120 => self.all_sound_off(),
+                                123 => self.all_notes_off(),
+                                _ => (),
+                            },
                             NoteEvent::MidiPitchBend { value, .. } => {
                                 self.bend = value * 2.0 - 1.0
                             }
@@ -671,6 +699,11 @@ impl VaPirus {
         p.cutoff.smoothed.next_block(&mut cutoff, len);
         p.resonance.smoothed.next_block(&mut res, len);
         p.gain.smoothed.next_block(&mut gain, len);
+        // Ladder feedback amount: used per voice for the input gain, and by the bank
+        let mut k = [0.0; MAX_BLOCK_SIZE];
+        for (k, &r) in k.iter_mut().zip(&res).take(len) {
+            *k = r * 4.2;
+        }
 
         // Shared LFO. Synced, it re-locks to the bar every block while the transport plays.
         let lfo_hz = match p.lfo_sync.value() {
@@ -866,10 +899,10 @@ impl VaPirus {
                 self.lane_gg[slot][i] = v.gg;
                 self.lane_amp[slot][i] = amp;
                 let pw = (pw_base[i] + lfo[i] * lfo_pwm).clamp(0.05, 0.95);
-                let k = res[i] * 4.2;
+                let kk = k[i];
                 // The ladder's passband drops to 1 / (1 + k); input gain buys it back
-                let in_gain = drive[i] * (1.0 + bass_comp * k);
-                let inv_head = 1.0 / (1.0 + k);
+                let in_gain = drive[i] * (1.0 + bass_comp * kk);
+                let inv_head = 1.0 / (1.0 + kk);
 
                 for j in 0..os {
                     // Where in this sample osc1 wraps, if it does: osc2's hard-sync reset point
@@ -908,9 +941,9 @@ impl VaPirus {
                     r = r * osc1_level[i] + o2r * osc2_level[i] + center;
 
                     let n = i * os + j;
-                    self.lane_x[slot * 2][n] = v.clip[0].tick(v.hpf[0].hp(l, hpf_gg[i]) * in_gain, 1.0 + k, inv_head);
+                    self.lane_x[slot * 2][n] = v.clip[0].tick(v.hpf[0].hp(l, hpf_gg[i]) * in_gain, 1.0 + kk, inv_head);
                     if !mono {
-                        self.lane_x[slot * 2 + 1][n] = v.clip[1].tick(v.hpf[1].hp(r, hpf_gg[i]) * in_gain, 1.0 + k, inv_head);
+                        self.lane_x[slot * 2 + 1][n] = v.clip[1].tick(v.hpf[1].hp(r, hpf_gg[i]) * in_gain, 1.0 + kk, inv_head);
                     }
                 }
             }
@@ -930,35 +963,30 @@ impl VaPirus {
         }
 
         // Ladders run BANK lanes at a time in structure-of-arrays form so they vectorise
-        let mut k = [0.0; MAX_BLOCK_SIZE];
-        for (k, &r) in k.iter_mut().zip(&res).take(len) {
-            *k = r * 4.2;
-        }
-        let mut bank_x = [[0.0f32; BANK]; MAX_BLOCK_SIZE * MAX_OS];
-        let mut bank_gg = [[0.0f32; BANK]; MAX_BLOCK_SIZE];
         for (group, chunk) in lanes[..n_lanes].chunks(BANK).enumerate() {
             let mut bank = LadderBank::default();
             for (l, &lane) in chunk.iter().enumerate() {
                 bank.set_lane(l, &ladders[group * BANK + l]);
-                for (n, x) in bank_x[..len * os].iter_mut().enumerate() {
+                for (n, x) in self.bank_x[..len * os].iter_mut().enumerate() {
                     x[l] = self.lane_x[lane][n];
                 }
-                for (i, g) in bank_gg[..len].iter_mut().enumerate() {
+                for (i, g) in self.bank_gg[..len].iter_mut().enumerate() {
                     g[l] = self.lane_gg[lane / 2][i];
                 }
             }
-            // Lanes past the chunk keep zero input and gg = 0, so they stay at zero
+            // Lanes past the chunk keep zero input and gg = 0, so they stay at zero. The scratch
+            // buffers persist between blocks, so this also clears last block's leftover lanes.
             for l in chunk.len()..BANK {
-                for x in bank_x[..len * os].iter_mut() {
+                for x in self.bank_x[..len * os].iter_mut() {
                     x[l] = 0.0;
                 }
-                for g in bank_gg[..len].iter_mut() {
+                for g in self.bank_gg[..len].iter_mut() {
                     g[l] = 0.0;
                 }
             }
-            bank.process(&mut bank_x[..len * os], &bank_gg[..len], &k[..len], os, mix);
+            bank.process(&mut self.bank_x[..len * os], &self.bank_gg[..len], &k[..len], os, mix);
             for (l, &lane) in chunk.iter().enumerate() {
-                for (n, x) in bank_x[..len * os].iter().enumerate() {
+                for (n, x) in self.bank_x[..len * os].iter().enumerate() {
                     self.lane_x[lane][n] = x[l];
                 }
                 if let Some(v) = self.voices[lane / 2].as_mut() {
@@ -1145,7 +1173,8 @@ impl VaPirus {
     }
 
     fn note_off(&mut self, voice_id: Option<i32>, channel: u8, note: u8) {
-        if self.params.voice_mode.value() == VoiceMode::Mono {
+        let mono = self.params.voice_mode.value() == VoiceMode::Mono;
+        if mono {
             self.held_remove(note);
             if self.held_len > 0 {
                 let top = self.held[self.held_len - 1];
@@ -1167,7 +1196,15 @@ impl VaPirus {
 
         let sustain = self.sustain;
         for v in self.voices.iter_mut().flatten() {
-            if voice_id == Some(v.voice_id) || (channel == v.channel && note == v.note) {
+            // A host that sends voice IDs means them, so a stale ID must not release whatever
+            // voice happens to hold the same key. Mono legato is the exception: one voice carries
+            // several keys and its ID follows the newest note, so the released key's ID no longer
+            // matches and the key itself is the only handle.
+            let hit = match voice_id {
+                Some(id) => id == v.voice_id || (mono && channel == v.channel && note == v.note),
+                None => channel == v.channel && note == v.note,
+            };
+            if hit {
                 if sustain {
                     v.sustained = true;
                 } else {
@@ -1201,6 +1238,26 @@ impl VaPirus {
                     *voice = None;
                 }
             }
+        }
+    }
+
+    /// CC 123: release everything as if the keys had come up. The pedal state is left alone, so a
+    /// pedal that is still down keeps working for the next notes.
+    fn all_notes_off(&mut self) {
+        self.held_len = 0;
+        for v in self.voices.iter_mut().flatten() {
+            v.sustained = false;
+            v.amp_env.gate_off();
+            v.flt_env.gate_off();
+        }
+    }
+
+    /// CC 120: silence now, with no release tail.
+    fn all_sound_off(&mut self) {
+        self.held_len = 0;
+        for v in self.voices.iter_mut().flatten() {
+            v.sustained = false;
+            v.amp_env.kill();
         }
     }
 
@@ -1425,21 +1482,6 @@ mod tests {
     }
 
     #[test]
-    fn gui_layout_covers_all_params() {
-        let params = VaPirusParams::default();
-        let mut expected: Vec<String> = params
-            .param_map()
-            .into_iter()
-            .map(|(id, _, _)| id)
-            .filter(|id| id != "editor-state")
-            .collect();
-        let mut actual: Vec<String> = editor::LAYOUT_PARAM_IDS.iter().map(|s| (*s).to_owned()).collect();
-        expected.sort();
-        actual.sort();
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
     fn hz_parser_accepts_plain_numbers_commas_and_shorthand() {
         assert_eq!(parse_hz_str("1234"), Some(1234.0));
         assert_eq!(parse_hz_str("1,234"), Some(1234.0));
@@ -1555,6 +1597,359 @@ mod tests {
         }
         assert_eq!(s.voices[0].unwrap().drift_lpf, before, "a short split stepped the drift LPF");
     }
+
+    #[test]
+    fn latency_is_three_samples_at_every_supported_rate() {
+        // 1 base sample (BLEP) + 0.5 / os (antiderivative clip) + 1.33..2.0 (decimator)
+        for sr in [44_100.0, 48_000.0, 88_200.0, 96_000.0, 192_000.0] {
+            assert_eq!(latency_samples(sr), 3, "{sr} Hz");
+        }
+    }
+
+    /// The decimator's share of the reported latency must match the filter itself, not a guess:
+    /// a 1 kHz sine through the same 4:1 chain `render` uses, measured as a phase shift.
+    #[test]
+    fn decimator_group_delay_matches_the_halfband_formula() {
+        let (fs, f, n) = (192_000.0f32, 1_000.0f32, 24_000);
+        let w = 2.0 * PI * f / fs;
+        let x: Vec<f32> = (0..n).map(|i| (w * i as f32).sin()).collect();
+        let (mut d4, mut d2) = (Decimator::default(), Decimator::default());
+        let mut y = Vec::with_capacity(n / 4);
+        for k in (0..n - 3).step_by(4) {
+            let a = d4.down(x[k], x[k + 1]);
+            let b = d4.down(x[k + 2], x[k + 3]);
+            y.push(d2.down(a, b));
+        }
+        let w2 = 2.0 * PI * f / 48_000.0;
+        let (mut s, mut c) = (0.0f64, 0.0f64);
+        for (k, &v) in y.iter().enumerate().skip(2_000) {
+            let p = w2 * k as f32;
+            s += (v * p.sin()) as f64;
+            c += (v * p.cos()) as f64;
+        }
+        // atan2 gives -w * delay for a sinusoid delayed by `delay`
+        let delay = -(c.atan2(s) as f32) / w2;
+        let expected = 1.5 * halfband_stage_delay();
+        assert!(
+            (delay - expected).abs() < 0.05,
+            "decimator delay {delay:.3} vs formula {expected:.3}"
+        );
+    }
+
+    #[test]
+    fn note_off_with_an_unknown_voice_id_leaves_other_voices_alone() {
+        let mut s = VaPirus { sample_rate: 48_000.0, ..Default::default() };
+        s.note_on(Some(1), 0, 60, 1.0);
+        s.note_on(Some(2), 0, 60, 1.0);
+        s.note_off(Some(999), 0, 60);
+        assert!(
+            s.voices.iter().flatten().all(|v| !v.amp_env.is_releasing()),
+            "an unmatched voice id released a voice"
+        );
+
+        s.note_off(Some(2), 0, 60);
+        let releasing: Vec<_> = s.voices.iter().flatten().filter(|v| v.amp_env.is_releasing()).collect();
+        assert_eq!(releasing.len(), 1, "the matching id should release exactly one voice");
+        assert_eq!(releasing[0].voice_id, 2);
+    }
+
+    #[test]
+    fn all_notes_off_releases_and_all_sound_off_kills() {
+        let mut s = VaPirus { sample_rate: 48_000.0, ..Default::default() };
+        for note in [60, 64, 67] {
+            s.note_on(None, 0, note, 1.0);
+        }
+        s.all_notes_off();
+        assert!(s.voices.iter().flatten().all(|v| v.amp_env.is_releasing()));
+        assert!(s.voices.iter().flatten().all(|v| !v.sustained));
+        assert_eq!(s.held_len, 0);
+
+        let mut s = VaPirus { sample_rate: 48_000.0, ..Default::default() };
+        for note in [60, 64, 67] {
+            s.note_on(None, 0, note, 1.0);
+        }
+        s.all_sound_off();
+        assert!(s.voices.iter().flatten().all(|v| v.amp_env.is_killed()));
+
+        // Mono: the held-note list must not resurrect a note after the panic
+        let mut s = VaPirus {
+            params: Arc::new(VaPirusParams {
+                voice_mode: EnumParam::new("Voice Mode", VoiceMode::Mono),
+                ..Default::default()
+            }),
+            sample_rate: 48_000.0,
+            ..Default::default()
+        };
+        s.note_on(Some(1), 0, 60, 1.0);
+        s.note_on(Some(2), 0, 67, 1.0);
+        s.all_notes_off();
+        assert_eq!(s.held_len, 0);
+        assert!(s.voices[0].unwrap().amp_env.is_releasing());
+    }
+
+    /// Minimal host: a fixed event list in, everything the plugin sends back recorded.
+    struct TestHost {
+        events: std::collections::VecDeque<NoteEvent<()>>,
+        transport: Transport,
+        sent: Vec<NoteEvent<()>>,
+        latency: std::cell::Cell<u32>,
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            Self {
+                events: Default::default(),
+                transport: Transport::new(48_000.0),
+                sent: Vec::new(),
+                latency: std::cell::Cell::new(0),
+            }
+        }
+
+        fn push(&mut self, event: NoteEvent<()>) {
+            self.events.push_back(event);
+        }
+
+        fn note_on(&mut self, key: u8) {
+            self.push(NoteEvent::NoteOn {
+                timing: 0,
+                voice_id: VoiceID::Wildcard,
+                channel: Channel::Number(0),
+                key: Key::Number(key),
+                velocity: 1.0,
+            });
+        }
+
+        fn note_off(&mut self, key: u8) {
+            self.push(NoteEvent::NoteOff {
+                timing: 0,
+                voice_id: VoiceID::Wildcard,
+                channel: Channel::Number(0),
+                key: Key::Number(key),
+                velocity: 0.0,
+            });
+        }
+
+        fn cc(&mut self, cc: u8, value: f32) {
+            self.push(NoteEvent::MidiCC {
+                timing: 0,
+                channel: 0,
+                cc,
+                value,
+            });
+        }
+    }
+
+    impl ProcessContext<VaPirus> for TestHost {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Vst3
+        }
+        fn execute_background(&self, _task: ()) {}
+        fn execute_gui(&self, _task: ()) {}
+        fn transport(&self) -> &Transport {
+            &self.transport
+        }
+        fn next_event(&mut self) -> Option<NoteEvent<()>> {
+            self.events.pop_front()
+        }
+        fn try_send_event(
+            &mut self,
+            event: NoteEvent<()>,
+        ) -> Result<(), (NoteEvent<()>, nice_plug::context::process::SendEventError)> {
+            self.sent.push(event);
+            Ok(())
+        }
+        fn set_latency_samples(&self, samples: u32) {
+            self.latency.set(samples);
+        }
+        fn request_restart(&self) {}
+        fn set_current_voice_capacity(&self, _capacity: u32) {}
+    }
+
+    impl ActivateContext<VaPirus> for TestHost {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Vst3
+        }
+        fn execute(&self, _task: ()) {}
+        fn set_latency_samples(&self, samples: u32) {
+            self.latency.set(samples);
+        }
+        fn set_current_voice_capacity(&self, _capacity: u32) {}
+    }
+
+    /// A host points every smoother at its parameter before processing; without that they stay
+    /// at zero and the render is silent.
+    fn prime(s: &VaPirus) {
+        let p = &s.params;
+        p.cutoff.smoothed.reset(p.cutoff.value());
+        p.resonance.smoothed.reset(p.resonance.value());
+        p.gain.smoothed.reset(p.gain.value());
+        p.ss_detune.smoothed.reset(p.ss_detune.value());
+        p.ss_mix.smoothed.reset(p.ss_mix.value());
+        p.ss_spread.smoothed.reset(p.ss_spread.value());
+        p.hpf.smoothed.reset(p.hpf.value());
+    }
+
+    /// Pushes `blocks` buffers of 64 samples through `process`, returns the peak seen.
+    fn run(s: &mut VaPirus, host: &mut TestHost, blocks: usize) -> f32 {
+        let mut peak = 0.0f32;
+        for _ in 0..blocks {
+            let n = 64;
+            let mut l = vec![0.0f32; n];
+            let mut r = vec![0.0f32; n];
+            let mut buffer = Buffer::default();
+            // SAFETY: the slices outlive the call, which is all `set_slices` asks for.
+            unsafe {
+                buffer.set_slices(n, |slices| {
+                    slices.clear();
+                    slices.push(&mut l[..]);
+                    slices.push(&mut r[..]);
+                });
+            }
+            let mut aux = AuxiliaryBuffers {
+                inputs: &mut [],
+                outputs: &mut [],
+            };
+            s.process(&mut buffer, &mut aux, host);
+            peak = l.iter().chain(&r).fold(peak, |m, x| m.max(x.abs()));
+        }
+        peak
+    }
+
+    #[test]
+    fn activate_reports_the_measured_latency() {
+        let mut s = VaPirus::default();
+        let mut host = TestHost::new();
+        let config = BufferConfig {
+            sample_rate: 48_000.0,
+            min_buffer_size: None,
+            max_buffer_size: 512,
+            process_mode: ProcessMode::Realtime,
+        };
+        assert!(s.activate(&VaPirus::AUDIO_IO_LAYOUTS[0], &config, &mut host));
+        assert_eq!(host.latency.get(), 3);
+        assert_eq!(s.sample_rate, 48_000.0);
+    }
+
+    #[test]
+    fn note_events_route_through_process() {
+        let mut s = VaPirus { sample_rate: 48_000.0, ..Default::default() };
+        prime(&s);
+        let mut host = TestHost::new();
+        host.note_on(60);
+        let peak = run(&mut s, &mut host, 8);
+        assert_eq!(s.voices.iter().flatten().count(), 1);
+        assert!(peak > 1e-3, "note on produced no audio: {peak}");
+
+        host.note_off(60);
+        run(&mut s, &mut host, 1);
+        assert!(s.voices[0].unwrap().amp_env.is_releasing());
+    }
+
+    #[test]
+    fn sustain_pedal_holds_notes_until_it_comes_up() {
+        let mut s = VaPirus { sample_rate: 48_000.0, ..Default::default() };
+        prime(&s);
+        let mut host = TestHost::new();
+        host.cc(64, 1.0);
+        host.note_on(60);
+        run(&mut s, &mut host, 4);
+
+        host.note_off(60);
+        run(&mut s, &mut host, 2);
+        let v = s.voices[0].unwrap();
+        assert!(v.sustained, "pedal down should hold the note");
+        assert!(!v.amp_env.is_releasing());
+
+        host.cc(64, 0.0);
+        run(&mut s, &mut host, 1);
+        assert!(s.voices[0].unwrap().amp_env.is_releasing());
+    }
+
+    #[test]
+    fn panic_ccs_clear_the_voices_through_process() {
+        let mut s = VaPirus { sample_rate: 48_000.0, ..Default::default() };
+        prime(&s);
+        let mut host = TestHost::new();
+        for key in [60, 64, 67] {
+            host.note_on(key);
+        }
+        run(&mut s, &mut host, 2);
+        assert_eq!(s.voices.iter().flatten().count(), 3);
+
+        // All notes off: released, but still fading
+        host.cc(123, 1.0);
+        run(&mut s, &mut host, 1);
+        assert!(s.voices.iter().flatten().all(|v| v.amp_env.is_releasing()));
+        assert!(s.voices.iter().flatten().any(|v| !v.amp_env.is_killed()));
+
+        // All sound off: cut immediately
+        host.cc(120, 1.0);
+        run(&mut s, &mut host, 1);
+        assert!(s.voices.iter().flatten().all(|v| v.amp_env.is_killed()));
+    }
+
+    #[test]
+    fn finished_voices_report_terminated() {
+        let mut s = VaPirus { sample_rate: 48_000.0, ..Default::default() };
+        prime(&s);
+        let mut host = TestHost::new();
+        host.note_on(60);
+        run(&mut s, &mut host, 2);
+        host.note_off(60);
+        // The default amp release is 300 ms to -40 dB, so the tail needs about twice that
+        run(&mut s, &mut host, 700);
+        assert_eq!(s.voices.iter().flatten().count(), 0, "voice outlived its release");
+        assert!(
+            host.sent.iter().any(|e| matches!(e, NoteEvent::VoiceTerminated { .. })),
+            "host never saw VoiceTerminated"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// Not a pass/fail test: prints the share of one core for 16 voices per oscillator setup.
+    /// `cargo test --release bench -- --nocapture`
+    #[test]
+    fn cpu_by_config() {
+        let cases = [
+            ("saw only", Osc1Wave::Saw, 0.0),
+            ("one supersaw", Osc1Wave::Supersaw, 0.0),
+            ("two supersaws", Osc1Wave::Supersaw, 0.8),
+        ];
+        for (name, wave, osc2) in cases {
+            let mut s = VaPirus {
+                params: Arc::new(VaPirusParams {
+                    osc1_wave: EnumParam::new("Osc1 Wave", wave),
+                    osc2_wave: EnumParam::new("Osc2 Wave", Osc2Wave::Supersaw),
+                    osc2_level: unit_param("Osc2 Level", osc2),
+                    ..Default::default()
+                }),
+                sample_rate: 48_000.0,
+                ..Default::default()
+            };
+            s.params.cutoff.smoothed.reset(3000.0);
+            s.params.gain.smoothed.reset(0.5);
+            s.params.ss_detune.smoothed.reset(0.45);
+            s.params.ss_mix.smoothed.reset(0.6);
+            s.params.ss_spread.smoothed.reset(0.8);
+            s.params.hpf.smoothed.reset(20.0);
+            for i in 0..NUM_VOICES {
+                s.voices[i] = Some(s.new_voice(None, 0, 40 + 2 * i as u8, 1.0));
+            }
+            let n = MAX_BLOCK_SIZE * 750;
+            let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+            let t = std::time::Instant::now();
+            for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+                let mut out = [&mut l[..], &mut r[..]];
+                s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0, None);
+            }
+            println!("{name}: {:.1}% of one core", t.elapsed().as_secs_f32() * 100.0);
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -1634,50 +2029,6 @@ mod sync_fm {
         );
         assert!(different(&free, &fm), "FM did not change the output");
     }
-}
 
-#[cfg(test)]
-mod bench {
-    use super::*;
-
-    /// Not a pass/fail test: prints the share of one core for 16 voices per oscillator setup.
-    /// `cargo test --release bench -- --nocapture`
-    #[test]
-    fn cpu_by_config() {
-        let cases = [
-            ("saw only", Osc1Wave::Saw, 0.0),
-            ("one supersaw", Osc1Wave::Supersaw, 0.0),
-            ("two supersaws", Osc1Wave::Supersaw, 0.8),
-        ];
-        for (name, wave, osc2) in cases {
-            let mut s = VaPirus {
-                params: Arc::new(VaPirusParams {
-                    osc1_wave: EnumParam::new("Osc1 Wave", wave),
-                    osc2_wave: EnumParam::new("Osc2 Wave", Osc2Wave::Supersaw),
-                    osc2_level: unit_param("Osc2 Level", osc2),
-                    ..Default::default()
-                }),
-                sample_rate: 48_000.0,
-                ..Default::default()
-            };
-            s.params.cutoff.smoothed.reset(3000.0);
-            s.params.gain.smoothed.reset(0.5);
-            s.params.ss_detune.smoothed.reset(0.45);
-            s.params.ss_mix.smoothed.reset(0.6);
-            s.params.ss_spread.smoothed.reset(0.8);
-            s.params.hpf.smoothed.reset(20.0);
-            for i in 0..NUM_VOICES {
-                s.voices[i] = Some(s.new_voice(None, 0, 40 + 2 * i as u8, 1.0));
-            }
-            let n = MAX_BLOCK_SIZE * 750;
-            let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
-            let t = std::time::Instant::now();
-            for start in (0..n).step_by(MAX_BLOCK_SIZE) {
-                let mut out = [&mut l[..], &mut r[..]];
-                s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0, None);
-            }
-            println!("{name}: {:.1}% of one core", t.elapsed().as_secs_f32() * 100.0);
-        }
-    }
 }
 
