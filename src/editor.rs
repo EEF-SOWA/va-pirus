@@ -15,10 +15,13 @@ use nice_plug_egui::{
 };
 
 use crate::presets::PRESETS;
-use crate::{ChorusMode, FilterMode, LfoShape, OscSync, LfoSync, Osc1Wave, Osc2Wave, Slope, VaPirusParams, VoiceMode};
+use crate::{
+    ChorusMode, DelayMode, DelayTime, FilterMode, LfoShape, LfoSync, Osc1Wave, Osc2Wave, OscSync,
+    Slope, VaPirusParams, VoiceMode,
+};
 
 pub const PANEL_W: u32 = 1040;
-pub const PANEL_H: u32 = 612;
+pub const PANEL_H: u32 = 752;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Mood {
@@ -58,6 +61,7 @@ struct Palette {
     amp_env: Color32,
     lfo: Color32,
     play: Color32,
+    fx: Color32,
     master: Color32,
 }
 
@@ -87,6 +91,7 @@ fn palette(mood: Mood) -> Palette {
             amp_env: Color32::from_rgb(255, 174, 96),
             lfo: Color32::from_rgb(176, 138, 255),
             play: Color32::from_rgb(176, 138, 255),
+            fx: Color32::from_rgb(96, 255, 190),
             master: Color32::from_rgb(255, 208, 116),
         },
         Mood::Sunrise => Palette {
@@ -113,6 +118,7 @@ fn palette(mood: Mood) -> Palette {
             amp_env: Color32::from_rgb(255, 194, 102),
             lfo: Color32::from_rgb(218, 178, 255),
             play: Color32::from_rgb(218, 178, 255),
+            fx: Color32::from_rgb(140, 240, 214),
             master: Color32::from_rgb(255, 236, 158),
         },
     }
@@ -276,8 +282,17 @@ impl NiceEguiApp for VaEditor {
                 draw_lfo_section(ui, lfo_rect, &params, &setter, &pal, &mut hover);
                 draw_play_section(ui, play_rect, &params, &setter, &pal, &mut hover);
 
+                let r3_y = r2_y + r2_h + gap;
+                let r3_h = 132.0;
+                let dly_w = 556.0;
+                let rev_w = content_w - dly_w - gap;
+                let dly_rect = Rect::from_min_size(pos2(full.left() + pad, r3_y), vec2(dly_w, r3_h));
+                let rev_rect = Rect::from_min_size(pos2(dly_rect.right() + gap, r3_y), vec2(rev_w, r3_h));
+                draw_delay_section(ui, dly_rect, &params, &setter, &pal, &mut hover);
+                draw_reverb_section(ui, rev_rect, &params, &setter, &pal, &mut hover);
+
                 let help_rect = Rect::from_min_size(
-                    pos2(full.left() + pad, r2_y + r2_h + 6.0),
+                    pos2(full.left() + pad, r3_y + r3_h + 6.0),
                     vec2(content_w, 30.0),
                 );
                 draw_help_bar(ui.painter(), help_rect, &pal, hover.as_ref());
@@ -2146,6 +2161,234 @@ fn draw_play_section(
     );
 }
 
+fn draw_delay_section(
+    ui: &mut Ui,
+    rect: Rect,
+    params: &VaPirusParams,
+    setter: &ParamSetter,
+    pal: &Palette,
+    hover: &mut Option<HoverInfo>,
+) {
+    let body = paint_card(
+        ui.painter(),
+        rect,
+        "DELAY",
+        "Tempo-synced echoes after the chorus",
+        pal.fx,
+        pal,
+    );
+    let sel_w = 286.0;
+    ui.painter().text(
+        pos2(body.left(), body.top() + 5.0),
+        Align2::LEFT_CENTER,
+        "TIME",
+        FontId::proportional(11.0),
+        pal.text_2,
+    );
+    draw_segmented(
+        ui,
+        Rect::from_min_size(pos2(body.left(), body.top() + 12.0), vec2(sel_w, 24.0)),
+        &params.delay_time,
+        setter,
+        pal,
+        "DELAY",
+        "Time",
+        "Echo length locked to host tempo; dotted 1/8 is the trance classic.",
+        pal.fx,
+        &[
+            ("1/16", DelayTime::Sixteenth),
+            ("1/8", DelayTime::Eighth),
+            ("1/8D", DelayTime::EighthD),
+            ("1/4", DelayTime::Quarter),
+            ("1/4D", DelayTime::QuarterD),
+            ("1/2", DelayTime::Half),
+            ("1/2D", DelayTime::HalfD),
+        ],
+        7,
+        hover,
+    );
+    ui.painter().text(
+        pos2(body.left(), body.top() + 47.0),
+        Align2::LEFT_CENTER,
+        "MODE",
+        FontId::proportional(11.0),
+        pal.text_2,
+    );
+    draw_segmented(
+        ui,
+        Rect::from_min_size(pos2(body.left(), body.top() + 54.0), vec2(sel_w, 22.0)),
+        &params.delay_mode,
+        setter,
+        pal,
+        "DELAY",
+        "Mode",
+        "Ping-Pong bounces repeats left and right; Stereo keeps channels apart.",
+        pal.fx,
+        &[("Stereo", DelayMode::Stereo), ("Ping-Pong", DelayMode::PingPong)],
+        2,
+        hover,
+    );
+
+    let on = params.delay_mix.value() > 0.001;
+    let kx = body.left() + sel_w + 10.0;
+    let kw = (body.right() - kx) / 3.0;
+    let k_rect = |i: usize| Rect::from_min_size(pos2(kx + i as f32 * kw, body.top()), vec2(kw, body.height()));
+    draw_knob(
+        ui,
+        k_rect(0),
+        &params.delay_mix,
+        setter,
+        pal,
+        KnobSpec {
+            section: "DELAY",
+            label: "Mix",
+            help: "Dry/wet blend of the echoes; 0% turns the delay off.",
+            accent: pal.fx,
+            radius: 17.5,
+            bipolar: false,
+            enabled: true,
+            compact_horizontal: false,
+            value_override: None,
+        },
+        hover,
+    );
+    draw_knob(
+        ui,
+        k_rect(1),
+        &params.delay_feedback,
+        setter,
+        pal,
+        KnobSpec {
+            section: "DELAY",
+            label: "Feedback",
+            help: "How much of each echo feeds the next repeat (up to 90%).",
+            accent: pal.fx,
+            radius: 17.5,
+            bipolar: false,
+            enabled: on,
+            compact_horizontal: false,
+            value_override: None,
+        },
+        hover,
+    );
+    draw_knob(
+        ui,
+        k_rect(2),
+        &params.delay_tone,
+        setter,
+        pal,
+        KnobSpec {
+            section: "DELAY",
+            label: "Tone",
+            help: "Low-pass in the feedback path: repeats darken as they fade.",
+            accent: pal.fx,
+            radius: 17.5,
+            bipolar: false,
+            enabled: on,
+            compact_horizontal: false,
+            value_override: None,
+        },
+        hover,
+    );
+}
+
+fn draw_reverb_section(
+    ui: &mut Ui,
+    rect: Rect,
+    params: &VaPirusParams,
+    setter: &ParamSetter,
+    pal: &Palette,
+    hover: &mut Option<HoverInfo>,
+) {
+    let body = paint_card(
+        ui.painter(),
+        rect,
+        "REVERB",
+        "Lush algorithmic tail after the delay",
+        pal.fx,
+        pal,
+    );
+    let on = params.reverb_mix.value() > 0.001;
+    let kw = body.width() / 4.0;
+    let k_rect = |i: usize| Rect::from_min_size(pos2(body.left() + i as f32 * kw, body.top()), vec2(kw, body.height()));
+    draw_knob(
+        ui,
+        k_rect(0),
+        &params.reverb_mix,
+        setter,
+        pal,
+        KnobSpec {
+            section: "REVERB",
+            label: "Mix",
+            help: "Dry/wet blend of the reverb; 0% turns the reverb off.",
+            accent: pal.fx,
+            radius: 18.0,
+            bipolar: false,
+            enabled: true,
+            compact_horizontal: false,
+            value_override: None,
+        },
+        hover,
+    );
+    draw_knob(
+        ui,
+        k_rect(1),
+        &params.reverb_decay,
+        setter,
+        pal,
+        KnobSpec {
+            section: "REVERB",
+            label: "Decay",
+            help: "Tail length (RT60): short rooms to long, lush halls, 0.2 to 12 s.",
+            accent: pal.fx,
+            radius: 18.0,
+            bipolar: false,
+            enabled: on,
+            compact_horizontal: false,
+            value_override: None,
+        },
+        hover,
+    );
+    draw_knob(
+        ui,
+        k_rect(2),
+        &params.reverb_tone,
+        setter,
+        pal,
+        KnobSpec {
+            section: "REVERB",
+            label: "Tone",
+            help: "High-frequency damping in the tank: lower values give a darker tail.",
+            accent: pal.fx,
+            radius: 18.0,
+            bipolar: false,
+            enabled: on,
+            compact_horizontal: false,
+            value_override: None,
+        },
+        hover,
+    );
+    draw_knob(
+        ui,
+        k_rect(3),
+        &params.reverb_predelay,
+        setter,
+        pal,
+        KnobSpec {
+            section: "REVERB",
+            label: "Pre-Delay",
+            help: "Silent gap before the reverb blooms; keeps the dry attack crisp.",
+            accent: pal.fx,
+            radius: 18.0,
+            bipolar: false,
+            enabled: on,
+            compact_horizontal: false,
+            value_override: None,
+        },
+        hover,
+    );
+}
+
 fn draw_help_bar(painter: &Painter, rect: Rect, pal: &Palette, hover: Option<&HoverInfo>) {
     let cr = CornerRadius::same(8);
     painter.rect_filled(rect, cr, pal.card_bg);
@@ -2185,7 +2428,7 @@ fn draw_help_bar(painter: &Painter, rect: Rect, pal: &Palette, hover: Option<&Ho
 
     // The signal-flow map lives here; the top bar hosts the preset dropdown. Drawn last and
     // right-aligned, so a hovered help text on the left never collides with it.
-    let flow = ["OSC", "FILTER", "AMP", "CHORUS", "OUT"];
+    let flow = ["OSC", "FILTER", "AMP", "CHORUS", "DELAY", "REVERB", "OUT"];
     let mut fx = rect.right() - 12.0;
     for (idx, &name) in flow.iter().enumerate().rev() {
         let r = painter.text(

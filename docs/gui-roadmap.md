@@ -1,6 +1,6 @@
 # VA Pirus GUI roadmap (M4)
 
-Status 2026-11-24: G1-G3 are built in `src/editor.rs` (GUI v3: Neon Dawn and Sunrise moods, 1040x612 panel). The synth has 47 params (added 2026-11-24: Filter Mode in the FILTER hero column above Slope; Osc2 Sync beside the OSC 2 label and an FM knob in the Osc2 row); Chorus and Gain sit in the top bar next to the factory preset dropdown. The layout test walks the `#[id]` declarations in `lib.rs` and requires each field to be drawn, so a control can't be dropped from a section. G4 and G5 are not done.
+Status 2026-12-18: G1-G3 are built in `src/editor.rs` (GUI v3: Neon Dawn and Sunrise moods, 1040x752 panel). The synth has 56 params: the 47 from 2026-11-24 plus the FX row (DELAY: Time, Mode, Mix, Feedback, Tone; REVERB: Mix, Decay, Tone, Pre-Delay). Chorus and Gain sit in the top bar next to the factory preset dropdown. The layout test walks the `#[id]` declarations in `lib.rs` and requires each field to be drawn, so a control can't be dropped from a section. G4 and G5 are not done.
 
 ## Constraints
 - Stack: `nice_plug_egui` 0.6 (egui 0.37, egui-baseview 0.9) on nice-plug 0.4.2. No new GUI crate.
@@ -28,7 +28,7 @@ Take structure and ideas from these, not their look: no copied artwork, colors, 
 
 Implementation references: nih-plug `plugins/examples/gain_gui_egui` (editor state, `ResizableWindow`), multi-fx-rack `knob()`, and the egui demo's `Painter` examples for curves.
 
-## Layout (all 47 params, GUI v3)
+## Layout (all 56 params, GUI v3)
 ```
 +-- TOP BAR: Preset [v]   Chorus [Off|I|II|I+II]   Gain (meter) ------------------------------+
 +-- OSC ------------------------------------------+-- FILTER ------------------------------+
@@ -41,8 +41,13 @@ Implementation references: nih-plug `plugins/examples/gain_gui_egui` (editor sta
 | (curve)          | (curve)           | Rate Pitch Cut PWM Amp      | Bend Wheel Amp Vel |
 |                  |                   | (shape preview)             |                    |
 +------------------+-------------------+-----------------------------+--------------------+
++-- DELAY ------------------------------------------------+-- REVERB -------------------------+
+| TIME [1/16|1/8|1/8D|1/4|1/4D|1/2|1/2D]  Mix Feedback Tone | Mix  Decay  Tone  Pre-Delay     |
+| MODE [Stereo|Ping-Pong]                                  |                                 |
++----------------------------------------------------------+---------------------------------+
++-- HELP BAR: hover tip / flow map  OSC > FILTER > AMP > CHORUS > DELAY > REVERB > OUT --------+
 ```
-Section counts: TOP 2, OSC 15, FILTER 10, FILTER ENV 4, AMP ENV 4, LFO 7, PLAY 5 = 47. Panel 1040x612 at 100%.
+Section counts: TOP 2, OSC 15, FILTER 10, FILTER ENV 4, AMP ENV 4, LFO 7, PLAY 5, DELAY 5, REVERB 4 = 56. Panel 1040x752 at 100%.
 
 ## Milestones
 

@@ -918,6 +918,295 @@ impl Chorus {
     }
 }
 
+/// Longest echo the delay line holds, in frames: 10.9 s at 48 kHz, 2.7 s at 192 kHz.
+/// Tempo-synced times clamp to it; 1/2D at 60 BPM (3 s) only exceeds it above ~175 kHz.
+pub const DELAY_LEN: usize = 1 << 19;
+
+/// Per-block delay settings: tempo-synced time and the panel controls.
+pub struct DelayCoefs {
+    /// Echo length in base-rate samples, 1..=DELAY_LEN - 2
+    pub samples: f32,
+    /// One-pole lowpass coefficient of the feedback path (tone)
+    pub tone: f32,
+    pub feedback: f32,
+    pub ping_pong: bool,
+    pub enabled: bool,
+}
+
+/// Tempo-synced stereo echo. Ping-Pong feeds a mono sum into the left line, the left output
+/// into the right line and the right output back into the left through `tone` and `feedback`,
+/// so repeats bounce L, R, L, ...; Stereo runs two independent lines.
+pub struct Delay {
+    /// Interleaved L/R ring, indexed as `2 * frame + channel`
+    buf: Box<[f32]>,
+    pos: usize,
+    lp: [f32; 2],
+    /// Peak wet magnitude of the previous block; a silent tail lets `render` skip the delay
+    peak: f32,
+    block_peak: f32,
+}
+
+impl Default for Delay {
+    fn default() -> Self {
+        Self {
+            buf: vec![0.0; 2 * DELAY_LEN].into_boxed_slice(),
+            pos: 0,
+            lp: [0.0; 2],
+            peak: 0.0,
+            block_peak: 0.0,
+        }
+    }
+}
+
+impl Delay {
+    pub fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.pos = 0;
+        self.lp = [0.0; 2];
+        self.peak = 0.0;
+        self.block_peak = 0.0;
+    }
+
+    /// True while the previous block's wet signal was loud enough that the tail is still running.
+    pub fn tail(&self) -> bool {
+        self.peak > 1e-6
+    }
+
+    pub fn finish_block(&mut self) {
+        self.peak = self.block_peak;
+        self.block_peak = 0.0;
+    }
+
+    #[inline]
+    pub fn tick(&mut self, x: [f32; 2], c: &DelayCoefs, mix: f32) -> [f32; 2] {
+        if !c.enabled {
+            return x;
+        }
+        // shortcut: linear read of the fractional delay; a static half-sample delay only
+        // tilts the top octave, which the tone lowpass hides
+        let rp = self.pos as f32 + DELAY_LEN as f32 - c.samples;
+        let i = rp as usize;
+        let f = rp - i as f32;
+        let (ia, ib) = ((i % DELAY_LEN) * 2, ((i + 1) % DELAY_LEN) * 2);
+        let out = [
+            self.buf[ia] + (self.buf[ib] - self.buf[ia]) * f,
+            self.buf[ia + 1] + (self.buf[ib + 1] - self.buf[ia + 1]) * f,
+        ];
+        let write = if c.ping_pong {
+            let lp = self.lp[0] + (out[1] - self.lp[0]) * c.tone;
+            self.lp[0] = flush(lp);
+            [0.5 * (x[0] + x[1]) + c.feedback * lp, out[0]]
+        } else {
+            let ll = self.lp[0] + (out[0] - self.lp[0]) * c.tone;
+            let lr = self.lp[1] + (out[1] - self.lp[1]) * c.tone;
+            self.lp = [flush(ll), flush(lr)];
+            [x[0] + c.feedback * ll, x[1] + c.feedback * lr]
+        };
+        self.buf[self.pos * 2] = flush(write[0]);
+        self.buf[self.pos * 2 + 1] = flush(write[1]);
+        self.pos = if self.pos + 1 == DELAY_LEN { 0 } else { self.pos + 1 };
+        self.block_peak = self.block_peak.max(out[0].abs()).max(out[1].abs());
+        let dry = 1.0 - mix;
+        [x[0] * dry + out[0] * mix, x[1] * dry + out[1] * mix]
+    }
+}
+
+const REV_LINES: usize = 8;
+/// Tank line lengths at 48 kHz in milliseconds, spaced so their modes don't line up.
+const REV_MS: [f32; REV_LINES] = [29.7, 37.1, 41.1, 43.7, 47.9, 53.3, 59.9, 67.7];
+/// 67.7 ms at 192 kHz is 13,000 samples.
+const REV_LINE_CAP: usize = 16_384;
+/// Input diffuser allpass lengths (ms) and gains, Dattorro's tunings.
+const REV_DIFF_MS: [f32; 4] = [4.771, 3.595, 12.735, 9.308];
+const REV_DIFF_G: [f32; 4] = [0.75, 0.75, 0.625, 0.625];
+/// 12.735 ms at 192 kHz is 2,445 samples.
+const REV_DIFF_CAP: usize = 4_096;
+/// 200 ms of pre-delay at 192 kHz is 38,400 samples.
+const REV_PRE_CAP: usize = 1 << 16;
+const INV_SQRT_8: f32 = 0.353_553_38;
+/// Unit-norm injection pattern: every tank mode gets excited.
+const REV_INJECT: [f32; REV_LINES] = [
+    INV_SQRT_8, -INV_SQRT_8, INV_SQRT_8, INV_SQRT_8, -INV_SQRT_8, INV_SQRT_8, -INV_SQRT_8, -INV_SQRT_8,
+];
+/// Two orthogonal Hadamard rows as output taps, so L and R stay decorrelated at unit energy.
+const REV_OUT_L: [f32; REV_LINES] = [
+    INV_SQRT_8, INV_SQRT_8, INV_SQRT_8, INV_SQRT_8, -INV_SQRT_8, -INV_SQRT_8, -INV_SQRT_8, -INV_SQRT_8,
+];
+const REV_OUT_R: [f32; REV_LINES] = [
+    INV_SQRT_8, -INV_SQRT_8, INV_SQRT_8, -INV_SQRT_8, INV_SQRT_8, -INV_SQRT_8, INV_SQRT_8, -INV_SQRT_8,
+];
+
+/// Per-block reverb settings.
+pub struct ReverbCoefs {
+    /// Pre-delay in base-rate samples, 0..=REV_PRE_CAP - 2
+    pub pre: f32,
+    /// Per-line decay gain for the chosen RT60 and line length
+    pub decay: [f32; REV_LINES],
+    /// One-pole lowpass coefficient of the damping in the tank
+    pub damp: f32,
+    pub enabled: bool,
+}
+
+/// Feedback delay network reverb: pre-delay, four Schroeder allpass diffusers, then eight damped
+/// delay lines mixed through an 8x8 Hadamard matrix. The matrix is orthogonal and every line
+/// gain is below one, so the tank always decays.
+pub struct Reverb {
+    tank: Box<[f32]>,
+    tank_pos: [usize; REV_LINES],
+    tank_len: [usize; REV_LINES],
+    lp: [f32; REV_LINES],
+    diff: Box<[f32]>,
+    diff_pos: [usize; 4],
+    diff_len: [usize; 4],
+    pre: Box<[f32]>,
+    pre_pos: usize,
+    sr: f32,
+    peak: f32,
+    block_peak: f32,
+}
+
+impl Default for Reverb {
+    fn default() -> Self {
+        Self {
+            tank: vec![0.0; REV_LINES * REV_LINE_CAP].into_boxed_slice(),
+            tank_pos: [0; REV_LINES],
+            tank_len: [1; REV_LINES],
+            lp: [0.0; REV_LINES],
+            diff: vec![0.0; 4 * REV_DIFF_CAP].into_boxed_slice(),
+            diff_pos: [0; 4],
+            diff_len: [1; 4],
+            pre: vec![0.0; REV_PRE_CAP].into_boxed_slice(),
+            pre_pos: 0,
+            sr: 0.0,
+            peak: 0.0,
+            block_peak: 0.0,
+        }
+    }
+}
+
+impl Reverb {
+    pub fn clear(&mut self) {
+        self.tank.fill(0.0);
+        self.tank_pos = [0; REV_LINES];
+        self.lp = [0.0; REV_LINES];
+        self.diff.fill(0.0);
+        self.diff_pos = [0; 4];
+        self.pre.fill(0.0);
+        self.pre_pos = 0;
+        self.peak = 0.0;
+        self.block_peak = 0.0;
+    }
+
+    /// True while the previous block's wet signal was loud enough that the tail is still running.
+    pub fn tail(&self) -> bool {
+        self.peak > 1e-6
+    }
+
+    pub fn finish_block(&mut self) {
+        self.peak = self.block_peak;
+        self.block_peak = 0.0;
+    }
+
+    /// Per-block settings; also recomputes the line lengths (and clears the state) when the
+    /// sample rate changes.
+    pub fn coefs(&mut self, sr: f32, rt60: f32, tone_hz: f32, pre_ms: f32, enabled: bool) -> ReverbCoefs {
+        if self.sr != sr {
+            self.sr = sr;
+            for (len, ms) in self.tank_len.iter_mut().zip(REV_MS) {
+                *len = ((ms * 0.001 * sr).round() as usize).clamp(16, REV_LINE_CAP - 2);
+            }
+            for (len, ms) in self.diff_len.iter_mut().zip(REV_DIFF_MS) {
+                *len = ((ms * 0.001 * sr).round() as usize).clamp(8, REV_DIFF_CAP - 2);
+            }
+            self.clear();
+        }
+        let decay = std::array::from_fn(|i| {
+            // One pass around line i takes `len / sr` seconds; -60 dB after `rt60` seconds
+            let secs = self.tank_len[i] as f32 / sr;
+            10f32.powf(-3.0 * secs / rt60.max(0.05))
+        });
+        ReverbCoefs {
+            pre: (pre_ms * 0.001 * sr).clamp(0.0, (REV_PRE_CAP - 2) as f32),
+            decay,
+            damp: 1.0 - (-2.0 * PI * tone_hz / sr).exp(),
+            enabled,
+        }
+    }
+
+    #[inline]
+    pub fn tick(&mut self, x: [f32; 2], c: &ReverbCoefs, mix: f32) -> [f32; 2] {
+        if !c.enabled {
+            return x;
+        }
+        // Pre-delay on the mono sum; write first so a zero delay reads the current sample
+        self.pre[self.pre_pos] = 0.5 * (x[0] + x[1]);
+        let k = c.pre.floor() as usize;
+        let f = c.pre - k as f32;
+        let p0 = (self.pre_pos + REV_PRE_CAP - k) % REV_PRE_CAP;
+        let p1 = (p0 + REV_PRE_CAP - 1) % REV_PRE_CAP;
+        let mut v = self.pre[p0] + (self.pre[p1] - self.pre[p0]) * f;
+        self.pre_pos = if self.pre_pos + 1 == REV_PRE_CAP { 0 } else { self.pre_pos + 1 };
+
+        // Four Schroeder allpasses smear the input into a diffuse burst before the tank
+        for (i, ((g, len), d)) in REV_DIFF_G
+            .iter()
+            .zip(self.diff_len.iter())
+            .zip(self.diff_pos.iter_mut())
+            .enumerate()
+        {
+            let idx = i * REV_DIFF_CAP + *d;
+            let y = self.diff[idx] - *g * v;
+            self.diff[idx] = flush(v + *g * y);
+            v = y;
+            *d = if *d + 1 == *len { 0 } else { *d + 1 };
+        }
+
+        // Tank: read every line, damp and decay it, mix through the Hadamard matrix, write back
+        let mut out = [0.0f32; REV_LINES];
+        let mut fb = [0.0f32; REV_LINES];
+        for i in 0..REV_LINES {
+            let o = self.tank[i * REV_LINE_CAP + self.tank_pos[i]];
+            out[i] = o;
+            let lp = self.lp[i] + (o - self.lp[i]) * c.damp;
+            self.lp[i] = flush(lp);
+            fb[i] = lp * c.decay[i];
+        }
+        let fb = hadamard8(fb);
+        for i in 0..REV_LINES {
+            let d = self.tank_pos[i];
+            self.tank[i * REV_LINE_CAP + d] = flush(fb[i] + v * REV_INJECT[i]);
+            self.tank_pos[i] = if d + 1 == self.tank_len[i] { 0 } else { d + 1 };
+        }
+        let mut wet = [0.0f32; 2];
+        for i in 0..REV_LINES {
+            wet[0] += out[i] * REV_OUT_L[i];
+            wet[1] += out[i] * REV_OUT_R[i];
+        }
+        self.block_peak = self.block_peak.max(wet[0].abs()).max(wet[1].abs());
+        let dry = 1.0 - mix;
+        [x[0] * dry + wet[0] * mix, x[1] * dry + wet[1] * mix]
+    }
+}
+
+/// In-place Walsh-Hadamard transform scaled by 1/sqrt(8): orthogonal 8x8 mixing.
+#[inline(always)]
+fn hadamard8(mut v: [f32; 8]) -> [f32; 8] {
+    let mut h = 1;
+    while h < 8 {
+        let mut i = 0;
+        while i < 8 {
+            for j in i..i + h {
+                let (a, b) = (v[j], v[j + h]);
+                v[j] = a + b;
+                v[j + h] = a - b;
+            }
+            i += 2 * h;
+        }
+        h *= 2;
+    }
+    v.map(|x| x * INV_SQRT_8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1450,5 +1739,214 @@ mod tests {
             let db = alias_db(&x[4096..], f0, sr);
             assert!(db < -75.0, "{f0} Hz pulse={pulse}: aliases at {db:.1} dB");
         }
+    }
+
+    fn delay_coefs(samples: f32, tone: f32, feedback: f32, ping_pong: bool) -> DelayCoefs {
+        DelayCoefs { samples, tone, feedback, ping_pong, enabled: true }
+    }
+
+    #[test]
+    fn delay_ping_pong_bounces_repeats_between_channels() {
+        let mut d = Delay::default();
+        let c = delay_coefs(100.0, 1.0, 0.5, true);
+        let (mut l, mut r) = (vec![0.0f32; 700], vec![0.0f32; 700]);
+        for i in 0..700 {
+            let x = if i == 0 { [1.0, 1.0] } else { [0.0, 0.0] };
+            let [a, b] = d.tick(x, &c, 1.0);
+            l[i] = a;
+            r[i] = b;
+        }
+        // First echo left at 100, then right at 200, then left at 300 with feedback 0.5 ...
+        assert!((l[100] - 1.0).abs() < 1e-3, "first echo {}", l[100]);
+        assert!((r[200] - 1.0).abs() < 1e-3, "second echo {}", r[200]);
+        assert!((l[300] - 0.5).abs() < 1e-3, "third echo {}", l[300]);
+        assert!((r[400] - 0.5).abs() < 1e-3, "fourth echo {}", r[400]);
+        assert!((l[500] - 0.25).abs() < 1e-3, "fifth echo {}", l[500]);
+        assert!(r[100].abs() < 1e-6 && l[200].abs() < 1e-6, "echo landed on the wrong side");
+        // Only the expected echo positions carry energy
+        let energy: f32 = l.iter().chain(&r).map(|v| v * v).sum();
+        let echoes: f32 = [1.0f32, 1.0, 0.5, 0.5, 0.25, 0.25].iter().map(|v| v * v).sum();
+        assert!((energy - echoes).abs() < 1e-3, "stray energy {energy} vs {echoes}");
+    }
+
+    #[test]
+    fn delay_stereo_mode_keeps_channels_separate_and_off_is_transparent() {
+        let mut d = Delay::default();
+        let c = delay_coefs(64.0, 1.0, 0.5, false);
+        let (mut l, mut r) = (vec![0.0f32; 300], vec![0.0f32; 300]);
+        for i in 0..300 {
+            let x = if i == 0 { [1.0, 0.0] } else { [0.0, 0.0] };
+            let [a, b] = d.tick(x, &c, 1.0);
+            l[i] = a;
+            r[i] = b;
+        }
+        assert!((l[64] - 1.0).abs() < 1e-3 && (l[128] - 0.5).abs() < 1e-3);
+        assert!(r.iter().all(|v| v.abs() < 1e-6), "stereo delay leaked into the right channel");
+
+        let off = DelayCoefs { enabled: false, ..delay_coefs(64.0, 1.0, 0.5, false) };
+        let mut d = Delay::default();
+        for i in 0..1000 {
+            let x = [i as f32 * 0.001, -i as f32 * 0.002];
+            assert_eq!(d.tick(x, &off, 0.5), x);
+        }
+    }
+
+    #[test]
+    fn delay_tone_darkens_repeats_and_feedback_stays_bounded() {
+        let mut d = Delay::default();
+        let c = delay_coefs(100.0, 0.2, 0.8, false);
+        let mut peak = [0.0f32; 3];
+        for i in 0..400 {
+            let x = if i == 0 { [1.0, 1.0] } else { [0.0, 0.0] };
+            let [a, _] = d.tick(x, &c, 1.0);
+            match i {
+                100 => peak[0] = a.abs(),
+                200 => peak[1] = a.abs(),
+                300 => peak[2] = a.abs(),
+                _ => {}
+            }
+        }
+        // Echo 1 is the raw impulse; echo 2 is lowpassed once (a = 0.2), echo 3 once more
+        assert!((peak[0] - 1.0).abs() < 1e-3, "first echo {peak:?}");
+        assert!((peak[1] - 0.8 * 0.2).abs() < 1e-3, "second echo {peak:?}");
+        assert!(peak[2] < peak[1] * 0.3, "tone did not darken the tail: {peak:?}");
+
+        // Hot input at maximum feedback must not diverge
+        let c = delay_coefs(97.3, 0.6, 0.9, true);
+        let mut d = Delay::default();
+        let mut rng = Rng(7);
+        for _ in 0..48_000 {
+            let y = d.tick([rng.bipolar(), rng.bipolar()], &c, 1.0);
+            assert!(y[0].is_finite() && y[1].is_finite() && y[0].abs() < 50.0 && y[1].abs() < 50.0);
+        }
+        // After the input stops, the tail decays until the delay reports idle
+        for _ in 0..20 {
+            for _ in 0..4800 {
+                d.tick([0.0, 0.0], &c, 0.0);
+            }
+            d.finish_block();
+        }
+        assert!(!d.tail(), "delay tail never fell below the idle threshold");
+    }
+
+    fn reverb_coefs(r: &mut Reverb, sr: f32, rt60: f32, tone: f32, pre_ms: f32) -> ReverbCoefs {
+        r.coefs(sr, rt60, tone, pre_ms, true)
+    }
+
+    #[test]
+    fn reverb_tail_decays_decorrelated_and_respects_predelay() {
+        let sr = 48_000.0;
+        let mut r = Reverb::default();
+        let c = reverb_coefs(&mut r, sr, 1.5, 12_000.0, 0.0);
+        let n = sr as usize * 4;
+        let (mut l, mut rr) = (vec![0.0f32; n], vec![0.0f32; n]);
+        for i in 0..n {
+            let x = if i == 0 { [1.0, 1.0] } else { [0.0, 0.0] };
+            let [a, b] = r.tick(x, &c, 1.0);
+            l[i] = a;
+            rr[i] = b;
+        }
+        let energy = |x: &[f32], a: usize, b: usize| x[a..b].iter().map(|v| v * v).sum::<f32>();
+        let (e_early, e_mid, e_late) = (
+            energy(&l, 0, sr as usize / 2),
+            energy(&l, sr as usize, sr as usize * 2),
+            energy(&l, sr as usize * 3, n),
+        );
+        assert!(e_early > 1e-4, "no reverb output");
+        // -60 dB after 1.5 s means the tail at 3-4 s is far below the first half second
+        assert!(e_late < e_early * 1e-3, "tail did not decay: early {e_early}, late {e_late}");
+        assert!(e_mid < e_early, "tail grew: early {e_early}, mid {e_mid}");
+        let dot: f32 = l.iter().zip(&rr).map(|(a, b)| a * b).sum();
+        let corr = dot / (energy(&l, 0, n) * energy(&rr, 0, n)).sqrt();
+        assert!(corr.abs() < 0.3, "reverb L/R too correlated: {corr}");
+        assert!(l.iter().chain(&rr).all(|v| v.is_finite()));
+
+        // Pre-delay holds the wet signal back (50 ms = 2400 samples)
+        let mut r = Reverb::default();
+        let c = reverb_coefs(&mut r, sr, 2.0, 12_000.0, 50.0);
+        let mut first = None;
+        for i in 0..4000 {
+            let x = if i == 0 { [1.0, 1.0] } else { [0.0, 0.0] };
+            let y = r.tick(x, &c, 1.0);
+            if first.is_none() && (y[0].abs() > 1e-6 || y[1].abs() > 1e-6) {
+                first = Some(i);
+            }
+        }
+        let first = first.expect("no output after the pre-delay");
+        assert!(first >= 2400, "pre-delay 50 ms = 2400 samples, output started at {first}");
+
+        // Mix 0 passes the dry signal through untouched
+        let mut r = Reverb::default();
+        let c = reverb_coefs(&mut r, sr, 2.0, 6000.0, 10.0);
+        let mut rng = Rng(9);
+        for _ in 0..500 {
+            let x = [rng.bipolar(), rng.bipolar()];
+            let y = r.tick(x, &c, 0.0);
+            assert_eq!(y, x);
+        }
+    }
+
+    #[test]
+    fn reverb_tone_controls_high_frequency_decay() {
+        let sr = 48_000.0;
+        // Ratio of high-frequency energy (first difference) to total energy of the tail
+        let hf_ratio = |tone: f32| {
+            let mut r = Reverb::default();
+            let c = reverb_coefs(&mut r, sr, 2.0, tone, 0.0);
+            let n = sr as usize * 2;
+            let mut y = vec![0.0f32; n];
+            for (i, out) in y.iter_mut().enumerate() {
+                let x = if i == 0 { [1.0, 1.0] } else { [0.0, 0.0] };
+                *out = r.tick(x, &c, 1.0)[0];
+            }
+            let tail = &y[sr as usize / 4..];
+            let total: f32 = tail.iter().map(|v| v * v).sum();
+            let hf: f32 = tail.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
+            hf / total
+        };
+        let dark = hf_ratio(1200.0);
+        let bright = hf_ratio(14_000.0);
+        assert!(bright > dark * 4.0, "tone did not change the tail spectrum: dark {dark}, bright {bright}");
+    }
+
+    #[test]
+    fn reverb_decay_sets_tail_length_and_extremes_stay_finite() {
+        let sr = 48_000.0;
+        let tail_rms = |rt60: f32| {
+            let mut r = Reverb::default();
+            let c = reverb_coefs(&mut r, sr, rt60, 12_000.0, 0.0);
+            let n = sr as usize * 2;
+            let mut acc = 0.0f64;
+            for i in 0..n {
+                let x = if i == 0 { [1.0, 1.0] } else { [0.0, 0.0] };
+                let y = r.tick(x, &c, 1.0);
+                if i >= sr as usize {
+                    acc += (y[0] * y[0] + y[1] * y[1]) as f64;
+                }
+            }
+            (acc / (2.0 * sr as f64)).sqrt() as f32
+        };
+        let short = tail_rms(0.3);
+        let long = tail_rms(6.0);
+        assert!(long > short * 30.0, "decay knob barely changed the tail: short {short}, long {long}");
+
+        // Longest decay, darkest tone, longest pre-delay, hot noise: bounded and finite
+        let mut r = Reverb::default();
+        let c = reverb_coefs(&mut r, sr, 12.0, 800.0, 200.0);
+        let mut rng = Rng(3);
+        let mut peak = 0.0f32;
+        for _ in 0..sr as usize {
+            let y = r.tick([rng.bipolar() * 2.0, rng.bipolar() * 2.0], &c, 1.0);
+            assert!(y[0].is_finite() && y[1].is_finite());
+            peak = peak.max(y[0].abs()).max(y[1].abs());
+        }
+        assert!(peak < 20.0, "reverb blew up: peak {peak}");
+        for _ in 0..400 {
+            for _ in 0..4800 {
+                r.tick([0.0, 0.0], &c, 0.0);
+            }
+            r.finish_block();
+        }
+        assert!(!r.tail(), "reverb tail never fell below the idle threshold");
     }
 }

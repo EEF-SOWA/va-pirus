@@ -13,7 +13,9 @@ pub struct Preset {
     /// Enum indices: Osc1Wave Supersaw/Saw/Pulse, Osc2Wave Saw/Pulse/Supersaw,
     /// Slope 24/12 dB, FilterMode LP/BP/HP/Notch, LfoShape Sine/Triangle/Saw/Square,
     /// LfoSync Off/1-1/1-2/1-4/1-8/1-16, VoiceMode Poly/Mono, OscSync Free/Sync,
-    /// ChorusMode Off/I/II/I+II.
+    /// ChorusMode Off/I/II/I+II, DelayTime 1/16, 1/8, 1/8D, 1/4, 1/4D, 1/2, 1/2D,
+    /// DelayMode Stereo/Ping-Pong. Delay and reverb mixes default to 0 (off), so presets
+    /// without `dly_*` or `rev_*` values stay dry.
     pub values: &'static [(&'static str, f32)],
 }
 
@@ -70,6 +72,15 @@ pub const PRESETS: &[Preset] = &[
             ("chorus", 2.0),
             ("drift", 0.35),
             ("gain", 0.177_827_94), // db_to_gain(-15.0)
+            ("dly_time", 2.0),
+            ("dly_mode", 1.0),
+            ("dly_mix", 0.18),
+            ("dly_fb", 0.38),
+            ("dly_tone", 5000.0),
+            ("rev_mix", 0.12),
+            ("rev_decay", 2.0),
+            ("rev_tone", 6500.0),
+            ("rev_pre", 15.0),
         ],
     },
     // Main-room supersaw: two octave-apart 7-saw layers, full spread, drive, chorus I+II
@@ -104,6 +115,15 @@ Preset {
         ("chorus", 3.0),
         ("drift", 0.35),
         ("gain", 0.112_201_85), // db_to_gain(-19.0)
+        ("dly_time", 2.0),
+        ("dly_mode", 1.0),
+        ("dly_mix", 0.16),
+        ("dly_fb", 0.35),
+        ("dly_tone", 4500.0),
+        ("rev_mix", 0.15),
+        ("rev_decay", 2.6),
+        ("rev_tone", 6000.0),
+        ("rev_pre", 20.0),
     ],
 },
     // Square LFO on Amp locked to 1/16: the trance gate, cut by the host's bar
@@ -135,6 +155,15 @@ Preset {
             ("lfo_amp", 1.0),
             ("chorus", 1.0),
             ("gain", 0.177_827_94), // db_to_gain(-15.0)
+            ("dly_time", 2.0),
+            ("dly_mode", 1.0),
+            ("dly_mix", 0.24),
+            ("dly_fb", 0.42),
+            ("dly_tone", 5000.0),
+            ("rev_mix", 0.1),
+            ("rev_decay", 1.8),
+            ("rev_tone", 6000.0),
+            ("rev_pre", 10.0),
         ],
     },
     // Osc1 hard-syncs osc2 at +7 st: metallic, swept by the filter env
@@ -163,6 +192,15 @@ Preset {
             ("bend_rng", 12.0),
             ("mw_vib", 0.5),
             ("gain", 0.125_892_54), // db_to_gain(-18.0)
+            ("dly_time", 2.0),
+            ("dly_mode", 1.0),
+            ("dly_mix", 0.17),
+            ("dly_fb", 0.32),
+            ("dly_tone", 4200.0),
+            ("rev_mix", 0.12),
+            ("rev_decay", 1.6),
+            ("rev_tone", 5500.0),
+            ("rev_pre", 12.0),
         ],
     },
     // One supersaw pushed to near-max detune and full spread: wide beating, no chorus
@@ -247,6 +285,15 @@ Preset {
         ("chorus", 2.0),
         ("drift", 0.25),
         ("gain", 0.158_489_32), // db_to_gain(-16.0)
+        ("dly_time", 2.0),
+        ("dly_mode", 1.0),
+        ("dly_mix", 0.14),
+        ("dly_fb", 0.3),
+        ("dly_tone", 3500.0),
+        ("rev_mix", 0.2),
+        ("rev_decay", 3.0),
+        ("rev_tone", 5000.0),
+        ("rev_pre", 25.0),
     ],
 },
     Preset {
@@ -296,6 +343,15 @@ Preset {
             ("chorus", 2.0),
             ("drift", 0.2),
             ("gain", 0.177_827_94), // db_to_gain(-15.0)
+            ("dly_time", 2.0),
+            ("dly_mode", 1.0),
+            ("dly_mix", 0.18),
+            ("dly_fb", 0.35),
+            ("dly_tone", 4200.0),
+            ("rev_mix", 0.16),
+            ("rev_decay", 2.2),
+            ("rev_tone", 5500.0),
+            ("rev_pre", 10.0),
         ],
     },
     // 16th-note supersaw pluck: 300 ms amp decay, zero sustain, chorus I, release long enough to overlap
@@ -324,6 +380,15 @@ Preset {
         ("chorus", 1.0),
         ("drift", 0.25),
         ("gain", 0.223_872_11), // db_to_gain(-13.0)
+        ("dly_time", 2.0),
+        ("dly_mode", 1.0),
+        ("dly_mix", 0.22),
+        ("dly_fb", 0.38),
+        ("dly_tone", 4500.0),
+        ("rev_mix", 0.14),
+        ("rev_decay", 1.8),
+        ("rev_tone", 6000.0),
+        ("rev_pre", 10.0),
     ],
 },
     // Chord stab: full detune and spread, 250 ms decay, bright cutoff, no chorus
@@ -352,6 +417,15 @@ Preset {
         ("chorus", 0.0),
         ("drift", 0.3),
         ("gain", 0.223_872_11), // db_to_gain(-13.0)
+        ("dly_time", 2.0),
+        ("dly_mode", 1.0),
+        ("dly_mix", 0.16),
+        ("dly_fb", 0.32),
+        ("dly_tone", 4500.0),
+        ("rev_mix", 0.16),
+        ("rev_decay", 2.0),
+        ("rev_tone", 6000.0),
+        ("rev_pre", 10.0),
     ],
 },
     // Glassy bell: 12 dB band-pass swept high, octave-up supersaw layer, key tracking 0.9, chorus I
@@ -386,6 +460,15 @@ Preset {
         ("chorus", 1.0),
         ("drift", 0.2),
         ("gain", 0.281_838_3), // db_to_gain(-11.0)
+        ("dly_time", 4.0),
+        ("dly_mode", 1.0),
+        ("dly_mix", 0.18),
+        ("dly_fb", 0.35),
+        ("dly_tone", 5200.0),
+        ("rev_mix", 0.22),
+        ("rev_decay", 2.8),
+        ("rev_tone", 6500.0),
+        ("rev_pre", 10.0),
     ],
 },
     // Percussive: 150 ms decay, res 0.72, 4.5-oct filter env, mono legato, 15 ms glide, no chorus
@@ -416,6 +499,15 @@ Preset {
         ("chorus", 0.0),
         ("drift", 0.2),
         ("gain", 0.251_188_64), // db_to_gain(-12.0)
+        ("dly_time", 0.0),
+        ("dly_mode", 1.0),
+        ("dly_mix", 0.15),
+        ("dly_fb", 0.25),
+        ("dly_tone", 4000.0),
+        ("rev_mix", 0.1),
+        ("rev_decay", 1.4),
+        ("rev_tone", 5500.0),
+        ("rev_pre", 5.0),
     ],
 },
     Preset {
@@ -475,6 +567,10 @@ Preset {
             ("chorus", 1.0),
             ("drift", 0.25),
             ("gain", 0.089_125_09), // db_to_gain(-21.0)
+            ("rev_mix", 0.28),
+            ("rev_decay", 4.0),
+            ("rev_tone", 6500.0),
+            ("rev_pre", 30.0),
         ],
     },
     // Free-running triangle on the cutoff: the slow opening pad
@@ -506,6 +602,10 @@ Preset {
             ("lfo_cut", 1.2),
             ("drift", 0.35),
             ("gain", 0.112_201_85), // db_to_gain(-19.0)
+            ("rev_mix", 0.25),
+            ("rev_decay", 4.5),
+            ("rev_tone", 5500.0),
+            ("rev_pre", 25.0),
         ],
     },
     // Low and resonant but compensated, octave-down layer, heavy drift, no chorus
@@ -537,6 +637,10 @@ Preset {
             ("lfo_cut", 0.25),
             ("drift", 0.85),
             ("gain", 0.1), // db_to_gain(-20.0)
+            ("rev_mix", 0.2),
+            ("rev_decay", 3.5),
+            ("rev_tone", 4000.0),
+            ("rev_pre", 20.0),
         ],
     },
     // Octave-up layer, high-passed and quiet, so it sits behind a lead
@@ -568,6 +672,10 @@ Preset {
             ("chorus", 2.0),
             ("drift", 0.4),
             ("gain", 0.089_125_09), // db_to_gain(-21.0)
+            ("rev_mix", 0.3),
+            ("rev_decay", 5.0),
+            ("rev_tone", 7000.0),
+            ("rev_pre", 30.0),
         ],
     },
     // Seven saws at full spread, chorus I: the wide reference pad, 3.5 kHz and slow
@@ -593,6 +701,10 @@ Preset {
             ("chorus", 1.0),
             ("drift", 0.3),
             ("gain", 0.158_489_32), // db_to_gain(-16.0)
+            ("rev_mix", 0.25),
+            ("rev_decay", 3.6),
+            ("rev_tone", 6000.0),
+            ("rev_pre", 20.0),
         ],
     },
     // 12 dB LP at 1.8 kHz, chorus II, no drive: softer and darker, still not Dark Pad
@@ -620,6 +732,10 @@ Preset {
             ("chorus", 2.0),
             ("drift", 0.25),
             ("gain", 0.141_253_75), // db_to_gain(-17.0)
+            ("rev_mix", 0.2),
+            ("rev_decay", 3.0),
+            ("rev_tone", 5000.0),
+            ("rev_pre", 15.0),
         ],
     },
     // Detune and spread both maxed with chorus I+II: width is the whole patch
@@ -648,6 +764,10 @@ Preset {
             ("chorus", 3.0),
             ("drift", 0.35),
             ("gain", 0.125_892_54), // db_to_gain(-18.0)
+            ("rev_mix", 0.22),
+            ("rev_decay", 3.5),
+            ("rev_tone", 6000.0),
+            ("rev_pre", 20.0),
         ],
     },
     // Free-running slow LFO plus heavy drift: the tone moves for as long as it is held
@@ -678,6 +798,10 @@ Preset {
             ("lfo_cut", 1.0),
             ("drift", 0.7),
             ("gain", 0.141_253_75), // db_to_gain(-17.0)
+            ("rev_mix", 0.26),
+            ("rev_decay", 4.5),
+            ("rev_tone", 6000.0),
+            ("rev_pre", 25.0),
         ],
     },
     Preset {
@@ -882,6 +1006,8 @@ mod tests {
         ("lfo_sync", 5.0),
         ("mode", 1.0),
         ("chorus", 3.0),
+        ("dly_time", 6.0),
+        ("dly_mode", 1.0),
     ];
 
     fn value(preset: &Preset, id: &str) -> Option<f32> {

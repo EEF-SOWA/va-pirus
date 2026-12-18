@@ -116,6 +116,46 @@ pub enum ChorusMode {
 }
 
 #[derive(Enum, PartialEq, Clone, Copy)]
+pub enum DelayTime {
+    #[name = "1/16"]
+    Sixteenth,
+    #[name = "1/8"]
+    Eighth,
+    #[name = "1/8D"]
+    EighthD,
+    #[name = "1/4"]
+    Quarter,
+    #[name = "1/4D"]
+    QuarterD,
+    #[name = "1/2"]
+    Half,
+    #[name = "1/2D"]
+    HalfD,
+}
+
+impl DelayTime {
+    /// Length of one echo in beats; D is a dotted note (1.5x).
+    pub fn beats(self) -> f32 {
+        match self {
+            Self::Sixteenth => 0.25,
+            Self::Eighth => 0.5,
+            Self::EighthD => 0.75,
+            Self::Quarter => 1.0,
+            Self::QuarterD => 1.5,
+            Self::Half => 2.0,
+            Self::HalfD => 3.0,
+        }
+    }
+}
+
+#[derive(Enum, PartialEq, Clone, Copy)]
+pub enum DelayMode {
+    Stereo,
+    #[name = "Ping-Pong"]
+    PingPong,
+}
+
+#[derive(Enum, PartialEq, Clone, Copy)]
 pub enum VoiceMode {
     Poly,
     #[name = "Mono Legato"]
@@ -226,6 +266,26 @@ pub struct VaPirusParams {
     gain: FloatParam,
     #[id = "chorus"]
     chorus: EnumParam<ChorusMode>,
+
+    #[id = "dly_time"]
+    delay_time: EnumParam<DelayTime>,
+    #[id = "dly_mode"]
+    delay_mode: EnumParam<DelayMode>,
+    #[id = "dly_mix"]
+    delay_mix: FloatParam,
+    #[id = "dly_fb"]
+    delay_feedback: FloatParam,
+    #[id = "dly_tone"]
+    delay_tone: FloatParam,
+
+    #[id = "rev_mix"]
+    reverb_mix: FloatParam,
+    #[id = "rev_decay"]
+    reverb_decay: FloatParam,
+    #[id = "rev_tone"]
+    reverb_tone: FloatParam,
+    #[id = "rev_pre"]
+    reverb_predelay: FloatParam,
 }
 
 fn unit_param(name: &str, default: f32) -> FloatParam {
@@ -373,6 +433,32 @@ impl Default for VaPirusParams {
             .with_string_to_value(formatters::s2v_f32_gain_to_db()),
             // Off by default so projects saved before the chorus existed sound the same
             chorus: EnumParam::new("Chorus", ChorusMode::Off),
+
+            delay_time: EnumParam::new("Delay Time", DelayTime::EighthD),
+            delay_mode: EnumParam::new("Delay Mode", DelayMode::PingPong),
+            // Mix 0 skips the effect, so old sessions and patches without FX stay unchanged
+            delay_mix: unit_param("Delay Mix", 0.0),
+            delay_feedback: FloatParam::new(
+                "Delay Feedback",
+                0.35,
+                FloatRange::Linear { min: 0.0, max: 0.9 },
+            )
+            .with_unit("%")
+            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_string_to_value(formatters::s2v_f32_percentage()),
+            delay_tone: hz_param("Delay Tone", 4500.0, 400.0, 16000.0),
+
+            reverb_mix: unit_param("Reverb Mix", 0.0),
+            reverb_decay: FloatParam::new(
+                "Reverb Decay",
+                2.0,
+                FloatRange::Skewed { min: 0.2, max: 12.0, factor: FloatRange::skew_factor(-2.0) },
+            )
+            .with_unit(" s")
+            .with_step_size(0.05)
+            .with_value_to_string(formatters::v2s_f32_rounded(2)),
+            reverb_tone: hz_param("Reverb Tone", 6000.0, 800.0, 18000.0),
+            reverb_predelay: ms_param("Reverb Pre-Delay", 20.0, 200.0),
         }
     }
 }
@@ -434,6 +520,8 @@ pub struct VaPirus {
     /// Per channel: 4x -> 2x (idle at 2x oversampling), then 2x -> 1x.
     decimators: [[Decimator; 2]; 2],
     chorus: Chorus,
+    delay: Delay,
+    reverb: Reverb,
     sustain: bool,
     /// Pitch bend in [-1, 1], scaled by the bend range at render time.
     bend: f32,
@@ -451,7 +539,7 @@ pub struct VaPirus {
     bank_x: [[f32; BANK]; MAX_BLOCK_SIZE * MAX_OS],
     bank_gg: [[f32; BANK]; MAX_BLOCK_SIZE],
     /// Last block's value of each ramped param (NaN after reset), see `render`.
-    ramp_prev: [f32; 7],
+    ramp_prev: [f32; 9],
 }
 
 impl Default for VaPirus {
@@ -469,6 +557,8 @@ impl Default for VaPirus {
             lfo_gate: 1.0,
             decimators: Default::default(),
             chorus: Chorus::default(),
+            delay: Delay::default(),
+            reverb: Reverb::default(),
             sustain: false,
             bend: 0.0,
             mod_wheel: 0.0,
@@ -480,7 +570,7 @@ impl Default for VaPirus {
             lane_amp: [[0.0; MAX_BLOCK_SIZE]; VOICE_SLOTS],
             bank_x: [[0.0; BANK]; MAX_BLOCK_SIZE * MAX_OS],
             bank_gg: [[0.0; BANK]; MAX_BLOCK_SIZE],
-            ramp_prev: [f32::NAN; 7],
+            ramp_prev: [f32::NAN; 9],
         }
     }
 }
@@ -549,7 +639,9 @@ impl Plugin for VaPirus {
         self.lfo_gate = 1.0;
         self.decimators = Default::default();
         self.chorus = Chorus::default();
-        self.ramp_prev = [f32::NAN; 7];
+        self.delay.clear();
+        self.reverb.clear();
+        self.ramp_prev = [f32::NAN; 9];
         self.peak[0].store(0, Ordering::Relaxed);
         self.peak[1].store(0, Ordering::Relaxed);
     }
@@ -781,8 +873,10 @@ impl VaPirus {
             util::db_to_gain(p.drive.value()),
             p.pulse_width.value(),
             p.osc2_fm.value(),
+            p.delay_mix.value(),
+            p.reverb_mix.value(),
         ];
-        let mut ramps = [[0.0f32; MAX_BLOCK_SIZE]; 7];
+        let mut ramps = [[0.0f32; MAX_BLOCK_SIZE]; 9];
         for ((r, prev), to) in ramps.iter_mut().zip(self.ramp_prev.iter_mut()).zip(targets) {
             let from = if prev.is_nan() { to } else { *prev };
             for (i, x) in r[..len].iter_mut().enumerate() {
@@ -790,7 +884,7 @@ impl VaPirus {
             }
             *prev = to;
         }
-        let [osc1_level, osc2_level, sub_level, noise_level, drive, pw_base, fm_depth] = ramps;
+        let [osc1_level, osc2_level, sub_level, noise_level, drive, pw_base, fm_depth, dly_mix, rev_mix] = ramps;
         let [osc2_on, sub_on, noise_on] =
             [osc2_level, sub_level, noise_level].map(|r| r[..len].iter().any(|&x| x != 0.0));
 
@@ -1021,6 +1115,22 @@ impl VaPirus {
             },
             sr,
         );
+        // An effect runs while its mix is up or its tail from the previous block is still audible
+        let dly_c = DelayCoefs {
+            samples: (p.delay_time.value().beats() * 60.0 / tempo * sr)
+                .clamp(1.0, (DELAY_LEN - 2) as f32),
+            tone: 1.0 - (-2.0 * PI * p.delay_tone.value() / sr).exp(),
+            feedback: p.delay_feedback.value(),
+            ping_pong: p.delay_mode.value() == DelayMode::PingPong,
+            enabled: dly_mix[..len].iter().any(|&m| m > 0.0) || self.delay.tail(),
+        };
+        let rev_c = self.reverb.coefs(
+            sr,
+            p.reverb_decay.value(),
+            p.reverb_tone.value(),
+            p.reverb_predelay.value(),
+            rev_mix[..len].iter().any(|&m| m > 0.0) || self.reverb.tail(),
+        );
         let mut blk_peak = [0.0f32; 2];
         for i in 0..len {
             let mut y = [0.0; 2];
@@ -1032,15 +1142,22 @@ impl VaPirus {
                     d2.down(b[0], b[1])
                 };
             }
+            // The LFO gate is the amp stage's trance gate: before the time effects, so echoes and
+            // reverb tails carry the rhythm through the closed half instead of being chopped
+            let y = [y[0] * gate[i], y[1] * gate[i]];
             let y = self.chorus.process(y, &chorus_c);
+            let y = self.delay.tick(y, &dly_c, dly_mix[i]);
+            let y = self.reverb.tick(y, &rev_c, rev_mix[i]);
             for c in 0..2 {
                 // Filter tails can decay into the subnormal range; flush them before the host sees them
-                let s = y[c] * gain[i] * gate[i];
+                let s = y[c] * gain[i];
                 let s = if s.abs() < 1e-30 { 0.0 } else { s };
                 output[c][start + i] = s;
                 blk_peak[c] = blk_peak[c].max(s.abs());
             }
         }
+        self.delay.finish_block();
+        self.reverb.finish_block();
         for (p, &pk) in self.peak.iter().zip(&blk_peak) {
             // Positive finite f32 bits sort monotonically, so fetch_max tracks the inter-frame peak
             if pk.is_finite() {
@@ -1441,6 +1558,157 @@ mod tests {
         let off_beat = render_gated(0.125);
         assert!(rms(&off_beat[500..2800]) < 1e-3);
         assert!(rms(&off_beat[3500..5800]) > 0.01);
+    }
+
+    /// Renders one held note at `tempo` for `n` samples, releasing it at sample 256.
+    fn render_note(params: VaPirusParams, tempo: f32, n: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut s = VaPirus { params: Arc::new(params), sample_rate: 48_000.0, ..Default::default() };
+        prime(&s);
+        s.voices[0] = Some(s.new_voice(None, 0, 60, 1.0));
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+            if start == 256 {
+                s.note_off(None, 0, 60);
+            }
+            let end = (start + MAX_BLOCK_SIZE).min(n);
+            let mut out = [&mut l[..], &mut r[..]];
+            s.render(&mut out, start, end, tempo, None);
+        }
+        (l, r)
+    }
+
+    /// Renders one note held for `n` samples.
+    fn render_held(params: VaPirusParams, tempo: f32, n: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut s = VaPirus { params: Arc::new(params), sample_rate: 48_000.0, ..Default::default() };
+        prime(&s);
+        s.voices[0] = Some(s.new_voice(None, 0, 60, 1.0));
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+            let end = (start + MAX_BLOCK_SIZE).min(n);
+            let mut out = [&mut l[..], &mut r[..]];
+            s.render(&mut out, start, end, tempo, None);
+        }
+        (l, r)
+    }
+
+    #[test]
+    fn effects_keep_wet_levels_in_a_sane_range() {
+        let n = 48_000;
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        let (dry_l, _) = render_held(VaPirusParams::default(), 120.0, n);
+        let dry = rms(&dry_l[n / 2..]);
+        let (dly_l, _) = render_held(
+            VaPirusParams { delay_mix: unit_param("Delay Mix", 1.0), ..Default::default() },
+            120.0,
+            n,
+        );
+        let (rev_l, _) = render_held(
+            VaPirusParams { reverb_mix: unit_param("Reverb Mix", 1.0), ..Default::default() },
+            120.0,
+            n,
+        );
+        let dly = rms(&dly_l[n / 2..]);
+        let rev = rms(&rev_l[n / 2..]);
+        assert!((0.2..2.0).contains(&(dly / dry)), "delay wet/dry RMS {:.2}", dly / dry);
+        assert!((0.2..2.0).contains(&(rev / dry)), "reverb wet/dry RMS {:.2}", rev / dry);
+    }
+
+    #[test]
+    fn delay_and_reverb_reach_the_rendered_output() {
+        let n = 24_000;
+        let (dry_l, _) = render_note(VaPirusParams::default(), 120.0, n);
+        let delay = VaPirusParams { delay_mix: unit_param("Delay Mix", 0.4), ..Default::default() };
+        let (dly_l, dly_r) = render_note(delay, 120.0, n);
+        let reverb = VaPirusParams { reverb_mix: unit_param("Reverb Mix", 0.4), ..Default::default() };
+        let (rev_l, rev_r) = render_note(reverb, 120.0, n);
+        let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(diff(&dry_l, &dly_l) > 0.01, "delay mix did not change the output");
+        assert!(diff(&dry_l, &rev_l) > 0.01, "reverb mix did not change the output");
+        assert!(diff(&dly_l, &rev_l) > 0.01, "delay and reverb produced the same output");
+        assert!(dly_l.iter().chain(&dly_r).chain(&rev_l).chain(&rev_r).all(|x| x.is_finite() && x.abs() < 4.0));
+    }
+
+    /// Drives chorus, delay and reverb through `process` with a host stub.
+    #[test]
+    fn effects_render_through_process() {
+        let mut s = VaPirus {
+            params: Arc::new(VaPirusParams {
+                chorus: EnumParam::new("Chorus", ChorusMode::II),
+                delay_mix: unit_param("Delay Mix", 0.4),
+                reverb_mix: unit_param("Reverb Mix", 0.4),
+                ..Default::default()
+            }),
+            sample_rate: 48_000.0,
+            ..Default::default()
+        };
+        prime(&s);
+        let mut host = TestHost::new();
+        host.note_on(60);
+        assert!(run(&mut s, &mut host, 64) > 1e-3);
+        host.note_off(60);
+        run(&mut s, &mut host, 64);
+    }
+
+    #[test]
+    fn delay_echo_locks_to_host_tempo() {
+        // Short pluck with a full-wet 1/8 echo: only the echo reaches the output, so its first
+        // sample sits at the tempo-synced delay time (plus the 3-sample voice path latency).
+        let pluck = || VaPirusParams {
+            amp_sustain: unit_param("Amp Sustain", 0.0),
+            amp_decay: ms_param("Amp Decay", 30.0, 10_000.0),
+            amp_release: ms_param("Amp Release", 10.0, 10_000.0),
+            delay_time: EnumParam::new("Delay Time", DelayTime::Eighth),
+            delay_mix: unit_param("Delay Mix", 1.0),
+            delay_feedback: FloatParam::new("Delay Feedback", 0.0, FloatRange::Linear { min: 0.0, max: 0.9 }),
+            delay_tone: hz_param("Delay Tone", 16_000.0, 400.0, 16_000.0),
+            ..Default::default()
+        };
+        let first_echo = |tempo: f32| {
+            let (l, _) = render_note(pluck(), tempo, 30_000);
+            l.iter().enumerate().skip(4000).find(|(_, v)| v.abs() > 0.005).map(|(i, _)| i).expect("no echo")
+        };
+        // 1/8 at 120 BPM = 0.25 s = 12000 samples; at 138 BPM = 10434.78 samples. The first
+        // sample over the threshold sits a few samples after the echo starts (attack ramp).
+        let at_120 = first_echo(120.0);
+        let at_138 = first_echo(138.0);
+        assert!((12_000..12_030).contains(&at_120), "120 BPM echo at {at_120}");
+        assert!((10_434..10_464).contains(&at_138), "138 BPM echo at {at_138}");
+        assert!((at_120 as i32 - at_138 as i32 - 1565).abs() <= 2, "tempo ratio off: {at_120} vs {at_138}");
+    }
+
+    #[test]
+    fn trance_gate_feeds_the_delay() {
+        // 1/8 square gate at 120 BPM (12000 samples, open for the first 6000) with a full-wet
+        // 1/16 ping-pong delay (6000 samples): the dry note is gated off, and the echo of the
+        // open half lands in the closed half, so the closed half carries sound and the next
+        // open half (dry gated off, silent half to echo) is quiet again.
+        let mut s = VaPirus {
+            params: Arc::new(VaPirusParams {
+                lfo_shape: EnumParam::new("LFO Shape", LfoShape::Square),
+                lfo_sync: EnumParam::new("LFO Sync", LfoSync::Eighth),
+                lfo_amp: unit_param("LFO > Amp", 1.0),
+                delay_time: EnumParam::new("Delay Time", DelayTime::Sixteenth),
+                delay_mix: unit_param("Delay Mix", 1.0),
+                delay_feedback: FloatParam::new("Delay Feedback", 0.0, FloatRange::Linear { min: 0.0, max: 0.9 }),
+                delay_tone: hz_param("Delay Tone", 16_000.0, 400.0, 16_000.0),
+                ..Default::default()
+            }),
+            sample_rate: 48_000.0,
+            ..Default::default()
+        };
+        prime(&s);
+        s.voices[0] = Some(s.new_voice(None, 0, 60, 1.0));
+        let n = 24_000;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+            let pos = start as f64 * 120.0 / 60.0 / 48_000.0;
+            let mut out = [&mut l[..], &mut r[..]];
+            s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0, Some(pos));
+        }
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        assert!(rms(&l[200..5800]) < 1e-3, "open half carried dry signal: {}", rms(&l[200..5800]));
+        assert!(rms(&l[6200..11800]) > 0.01, "closed half has no echo: {}", rms(&l[6200..11800]));
+        assert!(rms(&l[12200..17800]) < 1e-3, "second open half was not quiet: {}", rms(&l[12200..17800]));
     }
 
     #[test]
