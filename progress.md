@@ -1,6 +1,6 @@
 # VA Pirus progress
 
-Updated 2026-11-24. Repo: github.com/eefsowa-source/va-pirus (private).
+Updated 2026-11-24. Repo: github.com/EEF-SOWA/va-pirus (private).
 
 ## Done
 | Milestone | What | Verified by |
