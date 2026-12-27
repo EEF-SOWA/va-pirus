@@ -2,7 +2,7 @@
   "schema": "va-pirus-research-v1",
   "generated": "2026-11-24",
   "language": "en",
-  "project_root": "/Users/sungha/dev/va-pirus",
+  "project_root": "~/dev/va-pirus",
   "repo_commit_at_report": "7956d36",
   "human_report": "docs/research-dsp-gui-2026-11-24.md",
   "question": "Which research improves the va-pirus virtual-analog synth in DSP (hard sync, FM, BLEP, ladder filter) and GUI/UX (egui editor, knob gestures, host behavior)?",
