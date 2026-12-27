@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use nice_plug::prelude::*;
+use egui::accesskit::Action;
 use egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Response,
-    Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, Role,
+    self, pos2, vec2, Align2, Color32, CornerRadius, EventFilter, FontId, Key, Mesh, Painter, Pos2,
+    Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, Role,
 };
 use nice_plug::context::gui::GuiContext;
 use nice_plug_egui::baseview::HandlerError;
@@ -16,12 +17,30 @@ use nice_plug_egui::{
 
 use crate::presets::PRESETS;
 use crate::{
-    ChorusMode, DelayMode, DelayTime, FilterMode, LfoShape, LfoSync, Osc1Wave, Osc2Wave, OscSync,
-    Slope, VaPirusParams, VoiceMode,
+    filter_mix, ChorusMode, DelayMode, DelayTime, FilterMode, LfoShape, LfoSync, Osc1Wave, Osc2Wave,
+    OscSync, Slope, VaPirusParams, VoiceMode, RES_TO_K,
 };
 
-pub const PANEL_W: u32 = 1040;
-pub const PANEL_H: u32 = 752;
+pub const PANEL_W: u32 = 1120;
+pub const PANEL_H: u32 = 760;
+
+// Spacing scale; every gap and inset on the panel is one of these
+const S4: f32 = 4.0;
+const S8: f32 = 8.0;
+const S12: f32 = 12.0;
+const S16: f32 = 16.0;
+
+// Type scale
+const TEXT: f32 = 11.0;
+const TITLE: f32 = 13.0;
+const BRAND: f32 = 20.0;
+
+/// Height of every button, also the smallest click target.
+const BTN: f32 = 32.0;
+const CARD_HEAD: f32 = 28.0;
+
+const R_SMALL: CornerRadius = CornerRadius::same(4);
+const R_CARD: CornerRadius = CornerRadius::same(8);
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Mood {
@@ -37,89 +56,86 @@ impl Mood {
     ];
 }
 
+/// One light source at the top left: `rim` catches it, `shade` falls away from it.
+/// Colour marks the signal role: `osc` and `filter` are the heroes, `amp` is level, and everything
+/// that only modulates or decorates shares the quiet `util`.
 struct Palette {
-    sky_top: Color32,
-    sky_mid: Color32,
-    sky_bot: Color32,
-    glow_left: Color32,
-    glow_right: Color32,
-    glow_horizon: Color32,
-    card_bg: Color32,
-    card_border: Color32,
-    card_rim: Color32,
-    well_bg: Color32,
-    well_border: Color32,
-    knob_body: Color32,
-    knob_inner: Color32,
-    track_off: Color32,
+    bg_top: Color32,
+    bg_mid: Color32,
+    bg_bot: Color32,
+    horizon: Color32,
+    hero_card: Color32,
+    card: Color32,
+    menu: Color32,
+    edge: Color32,
+    rim: Color32,
+    shade: Color32,
+    well: Color32,
+    button: Color32,
+    knob_light: Color32,
+    knob_dark: Color32,
+    track: Color32,
     text_1: Color32,
     text_2: Color32,
     text_dim: Color32,
     osc: Color32,
     filter: Color32,
-    flt_env: Color32,
-    amp_env: Color32,
-    lfo: Color32,
-    play: Color32,
-    fx: Color32,
-    master: Color32,
+    amp: Color32,
+    util: Color32,
+    clip: Color32,
 }
 
 fn palette(mood: Mood) -> Palette {
     match mood {
         Mood::NeonDawn => Palette {
-            sky_top: Color32::from_rgb(7, 9, 24),
-            sky_mid: Color32::from_rgb(24, 15, 56),
-            sky_bot: Color32::from_rgb(66, 20, 68),
-            glow_left: Color32::from_rgb(45, 232, 255),
-            glow_right: Color32::from_rgb(255, 76, 206),
-            glow_horizon: Color32::from_rgb(255, 178, 96),
-            card_bg: Color32::from_rgba_unmultiplied(12, 14, 34, 210),
-            card_border: Color32::from_rgba_unmultiplied(126, 142, 230, 48),
-            card_rim: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-            well_bg: Color32::from_rgba_unmultiplied(7, 8, 22, 220),
-            well_border: Color32::from_rgba_unmultiplied(120, 140, 220, 42),
-            knob_body: Color32::from_rgb(20, 23, 50),
-            knob_inner: Color32::from_rgb(31, 35, 70),
-            track_off: Color32::from_rgba_unmultiplied(210, 220, 255, 34),
+            bg_top: Color32::from_rgb(7, 9, 20),
+            bg_mid: Color32::from_rgb(14, 13, 34),
+            bg_bot: Color32::from_rgb(44, 20, 50),
+            horizon: Color32::from_rgb(255, 150, 96),
+            hero_card: Color32::from_rgb(23, 26, 48),
+            card: Color32::from_rgb(16, 18, 35),
+            menu: Color32::from_rgb(20, 23, 44),
+            edge: Color32::from_rgb(38, 42, 70),
+            rim: Color32::from_rgb(62, 68, 104),
+            shade: Color32::from_rgb(4, 5, 12),
+            well: Color32::from_rgb(8, 9, 20),
+            button: Color32::from_rgb(28, 31, 56),
+            knob_light: Color32::from_rgb(74, 80, 122),
+            knob_dark: Color32::from_rgb(24, 27, 50),
+            track: Color32::from_rgb(48, 53, 84),
             text_1: Color32::from_rgb(242, 246, 255),
-            text_2: Color32::from_rgb(168, 178, 218),
-            text_dim: Color32::from_rgb(106, 114, 152),
-            osc: Color32::from_rgb(64, 236, 255),
-            filter: Color32::from_rgb(255, 96, 218),
-            flt_env: Color32::from_rgb(255, 96, 218),
-            amp_env: Color32::from_rgb(255, 174, 96),
-            lfo: Color32::from_rgb(176, 138, 255),
-            play: Color32::from_rgb(176, 138, 255),
-            fx: Color32::from_rgb(96, 255, 190),
-            master: Color32::from_rgb(255, 208, 116),
+            text_2: Color32::from_rgb(174, 183, 218),
+            text_dim: Color32::from_rgb(128, 136, 174),
+            osc: Color32::from_rgb(64, 224, 244),
+            filter: Color32::from_rgb(255, 104, 212),
+            amp: Color32::from_rgb(255, 182, 104),
+            util: Color32::from_rgb(158, 160, 220),
+            clip: Color32::from_rgb(255, 76, 100),
         },
         Mood::Sunrise => Palette {
-            sky_top: Color32::from_rgb(17, 21, 56),
-            sky_mid: Color32::from_rgb(82, 28, 86),
-            sky_bot: Color32::from_rgb(188, 84, 72),
-            glow_left: Color32::from_rgb(255, 116, 172),
-            glow_right: Color32::from_rgb(255, 198, 96),
-            glow_horizon: Color32::from_rgb(255, 224, 152),
-            card_bg: Color32::from_rgba_unmultiplied(22, 16, 44, 198),
-            card_border: Color32::from_rgba_unmultiplied(255, 226, 200, 54),
-            card_rim: Color32::from_rgba_unmultiplied(255, 246, 232, 34),
-            well_bg: Color32::from_rgba_unmultiplied(15, 11, 32, 210),
-            well_border: Color32::from_rgba_unmultiplied(255, 210, 180, 44),
-            knob_body: Color32::from_rgb(34, 22, 54),
-            knob_inner: Color32::from_rgb(50, 32, 72),
-            track_off: Color32::from_rgba_unmultiplied(255, 238, 220, 42),
+            bg_top: Color32::from_rgb(24, 17, 46),
+            bg_mid: Color32::from_rgb(70, 30, 74),
+            bg_bot: Color32::from_rgb(170, 78, 72),
+            horizon: Color32::from_rgb(255, 214, 140),
+            hero_card: Color32::from_rgb(46, 28, 62),
+            card: Color32::from_rgb(35, 21, 50),
+            menu: Color32::from_rgb(42, 26, 58),
+            edge: Color32::from_rgb(76, 48, 86),
+            rim: Color32::from_rgb(112, 76, 114),
+            shade: Color32::from_rgb(14, 8, 24),
+            well: Color32::from_rgb(20, 12, 32),
+            button: Color32::from_rgb(56, 35, 72),
+            knob_light: Color32::from_rgb(120, 82, 124),
+            knob_dark: Color32::from_rgb(48, 30, 64),
+            track: Color32::from_rgb(84, 56, 92),
             text_1: Color32::from_rgb(255, 248, 240),
-            text_2: Color32::from_rgb(230, 198, 192),
-            text_dim: Color32::from_rgb(154, 120, 134),
-            osc: Color32::from_rgb(255, 232, 180),
-            filter: Color32::from_rgb(255, 148, 186),
-            flt_env: Color32::from_rgb(255, 148, 186),
-            amp_env: Color32::from_rgb(255, 194, 102),
-            lfo: Color32::from_rgb(218, 178, 255),
-            play: Color32::from_rgb(218, 178, 255),
-            fx: Color32::from_rgb(140, 240, 214),
-            master: Color32::from_rgb(255, 236, 158),
+            text_2: Color32::from_rgb(230, 200, 198),
+            text_dim: Color32::from_rgb(178, 146, 160),
+            osc: Color32::from_rgb(255, 226, 164),
+            filter: Color32::from_rgb(255, 140, 178),
+            amp: Color32::from_rgb(255, 184, 96),
+            util: Color32::from_rgb(208, 172, 226),
+            clip: Color32::from_rgb(255, 84, 84),
         },
     }
 }
@@ -135,16 +151,14 @@ struct HoverInfo {
 #[derive(Default)]
 struct EditorUiState {
     mood: Mood,
-    peak_l: f32,
-    peak_r: f32,
-    hold_l: f32,
-    hold_r: f32,
+    peak: [f32; 2],
+    hold: [f32; 2],
+    /// Set by any sample over 0 dBFS; stays lit until the readout is clicked.
+    clipped: bool,
     last_time: f64,
     /// Selected factory preset by index into presets::PRESETS; None until the user picks one.
     preset: Option<usize>,
     preset_open: bool,
-    /// Where the dropdown button was drawn last frame; anchors the popup menu.
-    preset_btn: Option<Rect>,
 }
 
 /// Titles use this family; body text and values use egui's Proportional and Monospace slots.
@@ -192,11 +206,7 @@ pub fn create(
 
 impl NiceEguiApp for VaEditor {
     fn build(&mut self, egui_ctx: egui::Context, gui_ctx: GuiContext, _frame: &mut Frame) -> Result<(), HandlerError> {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(8, 10, 24);
-        egui_ctx.set_visuals(visuals);
-        install_fonts(&egui_ctx);
-        self.gui_ctx = Some(gui_ctx);
+        self.setup(&egui_ctx, gui_ctx);
         Ok(())
     }
 
@@ -205,100 +215,113 @@ impl NiceEguiApp for VaEditor {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+        self.draw(ui);
+    }
+}
+
+// Split from the trait because a `Frame` needs a real window and the snapshot tests have none
+impl VaEditor {
+    fn setup(&mut self, egui_ctx: &egui::Context, gui_ctx: GuiContext) {
+        egui_ctx.set_visuals(egui::Visuals::dark());
+        install_fonts(egui_ctx);
+        self.gui_ctx = Some(gui_ctx);
+    }
+
+    fn draw(&mut self, ui: &mut Ui) {
         let Some(gui_ctx) = self.gui_ctx.as_ref() else {
             return;
         };
         let setter = gui_ctx.param_setter();
-        let params = self.params.clone();
-        let peak = self.peak.clone();
-        let ui_state = &mut self.ui_state;
+        let state = &mut self.ui_state;
         let now = ui.input(|i| i.time);
-        let dt = if ui_state.last_time > 0.0 {
-            (now - ui_state.last_time).clamp(0.0, 0.1) as f32
+        let dt = if state.last_time > 0.0 {
+            (now - state.last_time).clamp(0.0, 0.1) as f32
         } else {
             1.0 / 60.0
         };
-        ui_state.last_time = now;
+        state.last_time = now;
 
         // Read and clear block peaks lock-free, then decay smoothly
-        let raw_l = f32::from_bits(peak[0].swap(0, Ordering::Relaxed)).clamp(0.0, 4.0);
-        let raw_r = f32::from_bits(peak[1].swap(0, Ordering::Relaxed)).clamp(0.0, 4.0);
-        let fall = (-dt * 7.5).exp();
-        let hold_fall = (-dt * 1.4).exp();
-        ui_state.peak_l = raw_l.max(ui_state.peak_l * fall);
-        ui_state.peak_r = raw_r.max(ui_state.peak_r * fall);
-        ui_state.hold_l = raw_l.max(ui_state.hold_l * hold_fall);
-        ui_state.hold_r = raw_r.max(ui_state.hold_r * hold_fall);
-        for v in [&mut ui_state.peak_l, &mut ui_state.peak_r, &mut ui_state.hold_l, &mut ui_state.hold_r] {
-            if *v <= 1e-4 {
-                *v = 0.0;
+        for ch in 0..2 {
+            let raw = f32::from_bits(self.peak[ch].swap(0, Ordering::Relaxed)).clamp(0.0, 4.0);
+            state.clipped |= raw > 1.0;
+            for (level, rate) in [(&mut state.peak[ch], 7.5), (&mut state.hold[ch], 1.4)] {
+                *level = raw.max(*level * (-dt * rate).exp());
+                if *level <= 1e-4 {
+                    *level = 0.0;
+                }
             }
         }
-        if ui_state.peak_l > 0.0 || ui_state.peak_r > 0.0 || ui_state.hold_l > 0.0 || ui_state.hold_r > 0.0 {
+        if state.peak.iter().chain(&state.hold).any(|&v| v > 0.0) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
 
-        let pal = palette(ui_state.mood);
-        let mut hover: Option<HoverInfo> = None;
-
+        let pal = palette(state.mood);
         egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(pal.sky_top).inner_margin(0.0))
+            .frame(egui::Frame::default().fill(pal.bg_top).inner_margin(0.0))
             .show(ui, |ui| {
                 let full = ui.max_rect();
-                let painter = ui.painter();
-                paint_sky_backdrop(painter, full, &pal);
-
-                let pad = 10.0;
-                let gap = 8.0;
-                let content_w = full.width() - pad * 2.0;
-
-                let top_rect = Rect::from_min_size(full.min + vec2(pad, pad), vec2(content_w, 56.0));
-                draw_top_bar(ui, top_rect, &params, &setter, &pal, ui_state, &mut hover);
-
-                let r1_y = top_rect.bottom() + gap;
-                let r1_h = 248.0;
-                let osc_w = 556.0;
-                let flt_w = content_w - osc_w - gap;
-                let osc_rect = Rect::from_min_size(pos2(full.left() + pad, r1_y), vec2(osc_w, r1_h));
-                let flt_rect = Rect::from_min_size(pos2(osc_rect.right() + gap, r1_y), vec2(flt_w, r1_h));
-
-                draw_osc_section(ui, osc_rect, &params, &setter, &pal, &mut hover);
-                draw_filter_section(ui, flt_rect, &params, &setter, &pal, &mut hover);
-
-                let r2_y = r1_y + r1_h + gap;
-                let r2_h = 236.0;
-                let fenv_w = 246.0;
-                let aenv_w = 246.0;
-                let lfo_w = 300.0;
-                let play_w = content_w - fenv_w - aenv_w - lfo_w - gap * 3.0;
-
-                let fenv_rect = Rect::from_min_size(pos2(full.left() + pad, r2_y), vec2(fenv_w, r2_h));
-                let aenv_rect = Rect::from_min_size(pos2(fenv_rect.right() + gap, r2_y), vec2(aenv_w, r2_h));
-                let lfo_rect = Rect::from_min_size(pos2(aenv_rect.right() + gap, r2_y), vec2(lfo_w, r2_h));
-                let play_rect = Rect::from_min_size(pos2(lfo_rect.right() + gap, r2_y), vec2(play_w, r2_h));
-
-                draw_filter_env_section(ui, fenv_rect, &params, &setter, &pal, &mut hover);
-                draw_amp_env_section(ui, aenv_rect, &params, &setter, &pal, &mut hover);
-                draw_lfo_section(ui, lfo_rect, &params, &setter, &pal, &mut hover);
-                draw_play_section(ui, play_rect, &params, &setter, &pal, &mut hover);
-
-                let r3_y = r2_y + r2_h + gap;
-                let r3_h = 132.0;
-                let dly_w = 556.0;
-                let rev_w = content_w - dly_w - gap;
-                let dly_rect = Rect::from_min_size(pos2(full.left() + pad, r3_y), vec2(dly_w, r3_h));
-                let rev_rect = Rect::from_min_size(pos2(dly_rect.right() + gap, r3_y), vec2(rev_w, r3_h));
-                draw_delay_section(ui, dly_rect, &params, &setter, &pal, &mut hover);
-                draw_reverb_section(ui, rev_rect, &params, &setter, &pal, &mut hover);
-
-                let help_rect = Rect::from_min_size(
-                    pos2(full.left() + pad, r3_y + r3_h + 6.0),
-                    vec2(content_w, 30.0),
-                );
-                draw_help_bar(ui.painter(), help_rect, &pal, hover.as_ref());
-                draw_preset_menu(ui, full, ui_state, &params, &setter, &pal);
+                paint_backdrop(ui.painter(), full, &pal);
+                let l = layout(full);
+                let mut p = Panel { params: &self.params, setter: &setter, pal: &pal, hover: None };
+                let preset_btn = p.top_bar(ui, l.top, state);
+                p.osc(ui, l.osc);
+                p.filter(ui, l.filter);
+                p.filter_env(ui, l.filter_env);
+                p.amp_env(ui, l.amp_env);
+                p.lfo(ui, l.lfo);
+                p.play(ui, l.play);
+                p.delay(ui, l.delay);
+                p.reverb(ui, l.reverb);
+                p.preset_menu(ui, preset_btn, state);
+                p.help_bar(ui.painter(), l.help);
             });
     }
+}
+
+struct Layout {
+    top: Rect,
+    osc: Rect,
+    filter: Rect,
+    filter_env: Rect,
+    amp_env: Rect,
+    lfo: Rect,
+    play: Rect,
+    delay: Rect,
+    reverb: Rect,
+    help: Rect,
+}
+
+/// Heroes get the tallest row; modulation and FX step down below it, in signal order.
+fn layout(full: Rect) -> Layout {
+    let inner = full.shrink(S12);
+    let mut y = inner.top();
+    let mut row = |h: f32| {
+        let r = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), h));
+        y += h + S8;
+        r
+    };
+    let (top, hero, modulation, fx, help) = (row(56.0), row(264.0), row(224.0), row(128.0), row(32.0));
+    let split = |r: Rect, w: f32| {
+        let (a, b) = r.split_left_right_at_x(r.left() + w);
+        (a, b.with_min_x(b.left() + S8))
+    };
+    let (osc, filter) = split(hero, 620.0);
+    let (filter_env, rest) = split(modulation, 248.0);
+    let (amp_env, rest) = split(rest, 248.0);
+    let (lfo, play) = split(rest, 336.0);
+    let (delay, reverb) = split(fx, 620.0);
+    Layout { top, osc, filter, filter_env, amp_env, lfo, play, delay, reverb, help }
+}
+
+/// Cell `i` of `n` equal columns.
+fn col(r: Rect, i: usize, n: usize) -> Rect {
+    let w = r.width() / n as f32;
+    Rect::from_min_size(pos2(r.left() + i as f32 * w, r.top()), vec2(w, r.height()))
+}
+
+fn at(r: Rect, x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(r.min + vec2(x, y), vec2(w, h))
 }
 
 fn with_alpha(c: Color32, a: u8) -> Color32 {
@@ -311,8 +334,12 @@ fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
 }
 
-fn stroke(w: f32, c: Color32) -> Stroke {
-    Stroke::new(w, c)
+fn text(p: &Painter, pos: Pos2, align: Align2, s: impl ToString, color: Color32) -> Rect {
+    p.text(pos, align, s, FontId::proportional(TEXT), color)
+}
+
+fn value(p: &Painter, pos: Pos2, align: Align2, s: impl ToString, size: f32, color: Color32) -> Rect {
+    p.text(pos, align, s, FontId::monospace(size), color)
 }
 
 fn push_vtx(mesh: &mut Mesh, pos: Pos2, col: Color32) -> u32 {
@@ -321,115 +348,92 @@ fn push_vtx(mesh: &mut Mesh, pos: Pos2, col: Color32) -> u32 {
     idx
 }
 
-fn paint_sky_backdrop(painter: &Painter, rect: Rect, pal: &Palette) {
+/// Horizontal colour bands joined into a smooth vertical gradient.
+fn paint_gradient(painter: &Painter, rect: Rect, stops: &[(f32, Color32)]) {
     let mut mesh = Mesh::default();
-    let mid_y = rect.top() + rect.height() * 0.52;
-    let i0 = push_vtx(&mut mesh, rect.left_top(), pal.sky_top);
-    let i1 = push_vtx(&mut mesh, rect.right_top(), pal.sky_top);
-    let i2 = push_vtx(&mut mesh, pos2(rect.left(), mid_y), pal.sky_mid);
-    let i3 = push_vtx(&mut mesh, pos2(rect.right(), mid_y), pal.sky_mid);
-    let i4 = push_vtx(&mut mesh, rect.left_bottom(), pal.sky_bot);
-    let i5 = push_vtx(&mut mesh, rect.right_bottom(), pal.sky_bot);
-    mesh.add_triangle(i0, i1, i3);
-    mesh.add_triangle(i0, i3, i2);
-    mesh.add_triangle(i2, i3, i5);
-    mesh.add_triangle(i2, i5, i4);
+    for &(t, c) in stops {
+        let y = rect.top() + rect.height() * t;
+        push_vtx(&mut mesh, pos2(rect.left(), y), c);
+        push_vtx(&mut mesh, pos2(rect.right(), y), c);
+    }
+    for i in 0..stops.len() as u32 - 1 {
+        let b = i * 2;
+        mesh.add_triangle(b, b + 1, b + 3);
+        mesh.add_triangle(b, b + 3, b + 2);
+    }
     painter.add(Shape::mesh(mesh));
-
-    // Smooth triangle-fan aurora blooms without stepped circle banding
-    let paint_bloom = |center: Pos2, radius: f32, color: Color32, peak_alpha: u8| {
-        let mut fan = Mesh::default();
-        let c_idx = push_vtx(&mut fan, center, with_alpha(color, peak_alpha));
-        let edge_col = with_alpha(color, 0);
-        let segs = 36;
-        let first_ring = fan.vertices.len() as u32;
-        for s in 0..=segs {
-            let a = (s as f32 / segs as f32) * 2.0 * PI;
-            push_vtx(&mut fan, center + vec2(a.cos(), a.sin()) * radius, edge_col);
-        }
-        for s in 0..segs {
-            fan.add_triangle(c_idx, first_ring + s as u32, first_ring + s as u32 + 1);
-        }
-        painter.add(Shape::mesh(fan));
-    };
-    paint_bloom(
-        pos2(rect.left() + rect.width() * 0.24, rect.top() + rect.height() * 0.28),
-        310.0,
-        pal.glow_left,
-        20,
-    );
-    paint_bloom(
-        pos2(rect.left() + rect.width() * 0.72, rect.top() + rect.height() * 0.30),
-        330.0,
-        pal.glow_right,
-        22,
-    );
-    paint_bloom(
-        pos2(rect.left() + rect.width() * 0.52, rect.bottom() - 20.0),
-        360.0,
-        pal.glow_horizon,
-        36,
-    );
 }
 
-fn paint_card(
-    painter: &Painter,
-    rect: Rect,
-    title: &str,
-    purpose: &str,
-    accent: Color32,
-    pal: &Palette,
-) -> Rect {
-    let cr = CornerRadius::same(10);
-    painter.rect_filled(rect, cr, pal.card_bg);
-    painter.rect_stroke(rect, cr, stroke(1.0, pal.card_border), StrokeKind::Inside);
+/// Triangle fan whose rim colour depends on direction; one call shades a disc or a soft glow.
+fn paint_disc(painter: &Painter, center: Pos2, radius: f32, mid: Color32, rim: impl Fn(f32) -> Color32) {
+    let mut fan = Mesh::default();
+    let c = push_vtx(&mut fan, center, mid);
+    let segs = 48;
+    for s in 0..=segs {
+        let a = s as f32 / segs as f32 * 2.0 * PI;
+        push_vtx(&mut fan, center + vec2(a.cos(), a.sin()) * radius, rim(a));
+    }
+    for s in 1..=segs {
+        fan.add_triangle(c, c + s, c + s + 1);
+    }
+    painter.add(Shape::mesh(fan));
+}
 
-    painter.line_segment(
-        [pos2(rect.left() + 14.0, rect.top() + 1.0), pos2(rect.right() - 14.0, rect.top() + 1.0)],
-        stroke(1.0, pal.card_rim),
+fn paint_glow(painter: &Painter, center: Pos2, radius: f32, color: Color32, alpha: u8) {
+    paint_disc(painter, center, radius, with_alpha(color, alpha), |_| Color32::TRANSPARENT);
+}
+
+fn paint_backdrop(painter: &Painter, rect: Rect, pal: &Palette) {
+    paint_gradient(painter, rect, &[(0.0, pal.bg_top), (0.55, pal.bg_mid), (1.0, pal.bg_bot)]);
+    paint_glow(painter, rect.center_bottom(), 460.0, pal.horizon, 40);
+}
+
+/// Raised surface: shadow falls down and right, the top edge catches the light.
+fn paint_raised(painter: &Painter, rect: Rect, cr: CornerRadius, fill: Color32, pal: &Palette) {
+    painter.rect_filled(rect.translate(vec2(1.0, 2.0)), cr, with_alpha(pal.shade, 150));
+    painter.rect_filled(rect, cr, fill);
+    painter.rect_stroke(rect, cr, Stroke::new(1.0, pal.edge), StrokeKind::Inside);
+    let r = cr.nw as f32;
+    painter.hline((rect.left() + r)..=(rect.right() - r), rect.top() + 0.5, Stroke::new(1.0, pal.rim));
+}
+
+/// Recessed surface: the same light, inverted.
+fn paint_well(painter: &Painter, rect: Rect, pal: &Palette) {
+    painter.rect_filled(rect, R_SMALL, pal.well);
+    painter.rect_stroke(rect, R_SMALL, Stroke::new(1.0, pal.shade), StrokeKind::Inside);
+    painter.hline((rect.left() + S4)..=(rect.right() - S4), rect.bottom() - 0.5, Stroke::new(1.0, pal.edge));
+}
+
+fn paint_focus(painter: &Painter, rect: Rect, pal: &Palette) {
+    painter.rect_stroke(rect, R_SMALL, Stroke::new(1.5, pal.text_1), StrokeKind::Outside);
+}
+
+/// Header plus surface; returns the body. `off` tags a section whose mix is at zero.
+fn paint_card(painter: &Painter, rect: Rect, hero: bool, sec: Section, purpose: &str, off: bool, pal: &Palette) -> Rect {
+    paint_raised(painter, rect, R_CARD, if hero { pal.hero_card } else { pal.card }, pal);
+    let y = rect.top() + S16;
+    painter.rect_filled(
+        Rect::from_center_size(pos2(rect.left() + S12 + 1.5, y), vec2(3.0, S12)),
+        CornerRadius::same(1),
+        if off { pal.text_dim } else { sec.accent },
     );
-    let bar = Rect::from_min_size(pos2(rect.left() + 12.0, rect.top() + 10.0), vec2(3.5, 16.0));
-    painter.rect_filled(bar, CornerRadius::same(2), accent);
-
-    painter.text(
-        pos2(rect.left() + 23.0, rect.top() + 18.0),
+    let title = painter.text(
+        pos2(rect.left() + S12 + S8, y),
         Align2::LEFT_CENTER,
-        title,
-        display_font(13.0),
-        pal.text_1,
+        sec.name,
+        display_font(TITLE),
+        if off { pal.text_2 } else { pal.text_1 },
     );
-    if !purpose.is_empty() {
-        let title_w = painter
-            .layout_no_wrap(title.to_owned(), display_font(13.0), pal.text_1)
-            .size()
-            .x;
-        painter.text(
-            pos2(rect.left() + 23.0 + title_w + 10.0, rect.top() + 18.5),
-            Align2::LEFT_CENTER,
-            purpose,
-            FontId::proportional(11.0),
-            pal.text_2,
-        );
+    text(painter, pos2(title.right() + S8, y), Align2::LEFT_CENTER, purpose, pal.text_dim);
+    if off {
+        text(painter, pos2(rect.right() - S12, y), Align2::RIGHT_CENTER, "OFF", pal.text_2);
     }
-
-    painter.line_segment(
-        [pos2(rect.left() + 10.0, rect.top() + 33.0), pos2(rect.right() - 10.0, rect.top() + 33.0)],
-        stroke(1.0, with_alpha(accent, 38)),
-    );
-
-    Rect::from_min_max(
-        pos2(rect.left() + 10.0, rect.top() + 38.0),
-        pos2(rect.right() - 10.0, rect.bottom() - 8.0),
-    )
+    Rect::from_min_max(rect.min + vec2(S12, CARD_HEAD), rect.max - vec2(S12, S12))
 }
 
-fn paint_glow_polyline(painter: &Painter, pts: &[Pos2], color: Color32, width: f32) {
-    if pts.len() < 2 {
-        return;
-    }
-    painter.add(Shape::line(pts.to_vec(), Stroke::new(width * 3.2, with_alpha(color, 34))));
-    painter.add(Shape::line(pts.to_vec(), Stroke::new(width * 1.8, with_alpha(color, 85))));
-    painter.add(Shape::line(pts.to_vec(), Stroke::new(width, color)));
+fn paint_glow_polyline(painter: &Painter, pts: Vec<Pos2>, color: Color32) {
+    painter.add(Shape::line(pts.clone(), Stroke::new(5.0, with_alpha(color, 36))));
+    painter.add(Shape::line(pts, Stroke::new(1.75, color)));
 }
 
 fn paint_arc(painter: &Painter, center: Pos2, radius: f32, a0: f32, a1: f32, stroke: Stroke) {
@@ -437,26 +441,35 @@ fn paint_arc(painter: &Painter, center: Pos2, radius: f32, a0: f32, a1: f32, str
     if span < 1e-3 {
         return;
     }
-    let steps = ((span * radius / 3.0).ceil() as usize).clamp(8, 56);
-    let mut pts = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
-        pts.push(center + vec2(a.cos(), a.sin()) * radius);
-    }
+    let steps = ((span * radius / 3.0).ceil() as usize).clamp(8, 64);
+    let pts = (0..=steps)
+        .map(|i| {
+            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+            center + vec2(a.cos(), a.sin()) * radius
+        })
+        .collect();
     painter.add(Shape::line(pts, stroke));
 }
 
-fn paint_glow_arc(painter: &Painter, center: Pos2, radius: f32, a0: f32, a1: f32, color: Color32, width: f32) {
-    if (a1 - a0).abs() < 1e-3 {
-        return;
+/// Normalized value after `steps` arrow presses. The range's own stepping can leave the range
+/// (egui and nice-plug both let it), so every step is clamped here.
+fn nudged<P: Param>(param: &P, steps: i32, fine: bool) -> f32 {
+    let mut norm = param.unmodulated_normalized_value();
+    for _ in 0..steps.unsigned_abs() {
+        let next = if steps > 0 {
+            param.next_normalized_step(norm, fine)
+        } else {
+            param.previous_normalized_step(norm, fine)
+        };
+        norm = next.clamp(0.0, 1.0);
     }
-    paint_arc(painter, center, radius, a0, a1, Stroke::new(width * 3.0, with_alpha(color, 28)));
-    paint_arc(painter, center, radius, a0, a1, Stroke::new(width * 1.7, with_alpha(color, 78)));
-    paint_arc(painter, center, radius, a0, a1, Stroke::new(width, color));
+    norm
 }
 
-fn handle_param_drag<P: Param>(
-    ui: &mut Ui,
+/// Drag, double-click reset, and arrow keys or screen-reader steps while focused. Clicking does
+/// not take focus: a focused widget makes egui swallow the host's keyboard (space, musical typing).
+fn handle_param_input<P: Param>(
+    ui: &Ui,
     response: &Response,
     param: &P,
     setter: &ParamSetter,
@@ -468,11 +481,11 @@ fn handle_param_drag<P: Param>(
         let start = param.unmodulated_normalized_value();
         ui.memory_mut(|m| m.data.insert_temp(drag_id, start));
     }
+    let fine = ui.input(|i| i.modifiers.shift);
     if response.dragged() {
         let current: f32 = ui
             .memory(|m| m.data.get_temp(drag_id))
             .unwrap_or_else(|| param.unmodulated_normalized_value());
-        let fine = ui.input(|i| i.modifiers.shift);
         let sens = match (vertical_span, fine) {
             (Some(span), false) => 1.0 / span.max(24.0),
             (Some(span), true) => 0.25 / span.max(24.0),
@@ -482,9 +495,30 @@ fn handle_param_drag<P: Param>(
         let normalized = (current - response.drag_delta().y * sens).clamp(0.0, 1.0);
         ui.memory_mut(|m| m.data.insert_temp(drag_id, normalized));
         setter.set_parameter_normalized(param, normalized);
+        ui.ctx().request_repaint();
     }
     if response.drag_stopped() {
         setter.end_set_parameter(param);
+        ui.ctx().request_repaint();
+    }
+
+    let mut steps = ui.input(|i| {
+        i.num_accesskit_action_requests(response.id, Action::Increment) as i32
+            - i.num_accesskit_action_requests(response.id, Action::Decrement) as i32
+    });
+    if response.has_focus() {
+        let arrows = EventFilter { vertical_arrows: true, horizontal_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(response.id, arrows));
+        steps += ui.input(|i| {
+            (i.num_presses(Key::ArrowUp) + i.num_presses(Key::ArrowRight)) as i32
+                - (i.num_presses(Key::ArrowDown) + i.num_presses(Key::ArrowLeft)) as i32
+        });
+    }
+    if steps != 0 {
+        setter.begin_set_parameter(param);
+        setter.set_parameter_normalized(param, nudged(param, steps, fine));
+        setter.end_set_parameter(param);
+        ui.ctx().request_repaint();
     }
 
     // baseview hosts don't always synthesize double_clicked(), so also time consecutive clicks
@@ -502,2063 +536,858 @@ fn handle_param_drag<P: Param>(
         setter.begin_set_parameter(param);
         setter.set_parameter(param, param.default_plain_value());
         setter.end_set_parameter(param);
+        ui.ctx().request_repaint();
     }
 }
 
-struct KnobSpec<'a> {
-    section: &'static str,
+/// Fits a value under a narrow control: drops the unit's space, then the decimals. The help bar
+/// always shows the exact value.
+fn compact_val(raw: &str) -> String {
+    const MAX: usize = 7;
+    if raw.chars().count() <= MAX {
+        return raw.to_owned();
+    }
+    let tight = raw.replace(' ', "");
+    match tight.split_once('.') {
+        Some((whole, rest)) if tight.chars().count() > MAX => {
+            format!("{whole}{}", rest.trim_start_matches(|c: char| c.is_ascii_digit()))
+        }
+        _ => tight,
+    }
+}
+
+fn to_db(lin: f32) -> f32 {
+    20.0 * lin.max(1e-6).log10()
+}
+
+/// Meter position of a linear peak, -48 to 0 dBFS.
+fn meter_norm(lin: f32) -> f32 {
+    ((to_db(lin) + 48.0) / 48.0).clamp(0.0, 1.0)
+}
+
+/// Magnitude in dB of the low cut and ladder at `f`: the linear response of the DSP's own tap mix.
+fn filter_db(f: f32, cutoff: f32, hpf: f32, k: f32, bass_comp: f32, mix: &[f32; 5]) -> f32 {
+    // One ladder pole, 1 / (1 + jw), as a complex number
+    let w = f / cutoff;
+    let pole = (1.0 / (1.0 + w * w), -w / (1.0 + w * w));
+    let mul = |a: (f32, f32), b: (f32, f32)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+    let mut tap = (1.0, 0.0);
+    let mut sum = (0.0, 0.0);
+    for (i, &m) in mix.iter().enumerate() {
+        if i > 0 {
+            tap = mul(tap, pole);
+        }
+        sum = (sum.0 + m * tap.0, sum.1 + m * tap.1);
+    }
+    let feedback = (1.0 + k * tap.0).hypot(k * tap.1);
+    let low_cut = (f / hpf) / (1.0f32).hypot(f / hpf);
+    to_db(low_cut * (1.0 + bass_comp * k) * sum.0.hypot(sum.1) / feedback.max(1e-3))
+}
+
+#[derive(Clone, Copy)]
+struct Section {
+    name: &'static str,
+    accent: Color32,
+}
+
+/// Three knob sizes carry the hierarchy; all share one cap, track and light.
+#[derive(Clone, Copy, PartialEq)]
+enum Size {
+    Hero,
+    Standard,
+    Utility,
+}
+
+impl Size {
+    fn radius(self) -> f32 {
+        match self {
+            Self::Hero => 38.0,
+            Self::Standard => 24.0,
+            Self::Utility => 18.0,
+        }
+    }
+
+    /// Dial, label and value stacked.
+    fn height(self) -> f32 {
+        self.radius() * 2.0 + 36.0
+    }
+}
+
+struct Knob {
+    sec: Section,
     label: &'static str,
     help: &'static str,
-    accent: Color32,
-    radius: f32,
+    size: Size,
     bipolar: bool,
     enabled: bool,
-    compact_horizontal: bool,
-    value_override: Option<&'a str>,
+    /// Label and value to the right of the dial instead of below it.
+    beside: bool,
+    value: Option<String>,
 }
 
-fn draw_knob<P: Param>(
-    ui: &mut Ui,
-    rect: Rect,
-    param: &P,
-    setter: &ParamSetter,
-    pal: &Palette,
-    spec: KnobSpec<'_>,
-    hover: &mut Option<HoverInfo>,
-) {
-    let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt((spec.section, spec.label)));
-    let dial_size = vec2(spec.radius * 2.0 + 10.0, spec.radius * 2.0 + 10.0);
-    let dial_center = if spec.compact_horizontal {
-        pos2(rect.left() + spec.radius + 6.0, rect.center().y)
-    } else {
-        pos2(rect.center().x, rect.top() + spec.radius + 7.0)
-    };
-    let hit_rect = Rect::from_center_size(dial_center, dial_size);
-    let response = child.interact(
-        if spec.compact_horizontal { rect } else { hit_rect },
-        child.scope_id().with("knob"),
-        Sense::click_and_drag(),
-    );
-    let val_str = param.to_string();
-    let shown_val = spec.value_override.unwrap_or(&val_str);
-    // Narrow cells: drop the unit's space so a long value like "-100.00 ct" stays inside
-    let shown_short = compact_val(shown_val);
-    response.widget_info(|| {
-        WidgetInfo::labeled(Role::Slider, spec.enabled, format!("{} {}", spec.label, shown_val))
-    });
-
-    handle_param_drag(&mut child, &response, param, setter, None);
-
-    if response.hovered() || response.dragged() {
-        *hover = Some(HoverInfo {
-            section: spec.section,
-            label: spec.label,
-            value: shown_val.to_owned(),
-            help: spec.help,
-            accent: spec.accent,
-        });
+impl Knob {
+    fn new(sec: Section, size: Size, label: &'static str, help: &'static str) -> Self {
+        Self { sec, label, help, size, bipolar: false, enabled: true, beside: false, value: None }
     }
 
-    let painter = child.painter();
-    let norm = param.unmodulated_normalized_value();
-    let active_color = if spec.enabled { spec.accent } else { pal.text_dim };
-    let (a_start, a_sweep) = (0.75 * PI, 1.5 * PI);
-    let a_val = a_start + a_sweep * norm;
-
-    let arc_r = spec.radius;
-    paint_arc(
-        painter,
-        dial_center,
-        arc_r,
-        a_start,
-        a_start + a_sweep,
-        stroke(2.6, pal.track_off),
-    );
-
-    let arc_from = if spec.bipolar { a_start + a_sweep * 0.5 } else { a_start };
-    // Glow only on the hero knob and the one under the hand, so hierarchy survives the neon
-    let lit = spec.radius > 30.0 || response.hovered() || response.dragged();
-    if spec.enabled && lit {
-        paint_glow_arc(painter, dial_center, arc_r, arc_from, a_val, active_color, 2.4);
-    } else if spec.enabled {
-        paint_arc(painter, dial_center, arc_r, arc_from, a_val, stroke(2.4, active_color));
-    } else {
-        paint_arc(painter, dial_center, arc_r, arc_from, a_val, stroke(2.2, pal.text_dim));
-    }
-    if spec.bipolar {
-        let a_mid = a_start + a_sweep * 0.5;
-        let d_mid = vec2(a_mid.cos(), a_mid.sin());
-        painter.line_segment(
-            [dial_center + d_mid * (arc_r - 2.5), dial_center + d_mid * (arc_r + 2.5)],
-            stroke(1.4, with_alpha(pal.text_1, 140)),
-        );
+    fn bipolar(self) -> Self {
+        Self { bipolar: true, ..self }
     }
 
-    let cap_r = (spec.radius - 5.5).max(8.0);
-    if response.hovered() || response.dragged() {
-        painter.circle_filled(dial_center, cap_r + 3.5, with_alpha(active_color, 24));
-    }
-    painter.circle_filled(dial_center, cap_r, pal.knob_body);
-    painter.circle_filled(dial_center, (cap_r - 2.5).max(5.0), pal.knob_inner);
-    painter.circle_stroke(
-        dial_center,
-        cap_r,
-        stroke(
-            1.0,
-            if response.hovered() || response.dragged() {
-                with_alpha(active_color, 180)
-            } else {
-                with_alpha(pal.text_1, 34)
-            },
-        ),
-    );
-
-    let dir = vec2(a_val.cos(), a_val.sin());
-    let p_in = dial_center + dir * (cap_r * 0.25);
-    let p_out = dial_center + dir * (cap_r - 2.0);
-    painter.line_segment([p_in, p_out], stroke(2.0, blend(active_color, Color32::WHITE, 0.35)));
-    let tip = dial_center + dir * arc_r;
-    if spec.enabled {
-        painter.circle_filled(tip, 2.5, blend(active_color, Color32::WHITE, 0.5));
-    }
-
-    let lbl_color = if spec.enabled { pal.text_2 } else { pal.text_dim };
-    let val_color = if spec.enabled { pal.text_1 } else { pal.text_dim };
-    let val_sz = 11.0;
-    let lbl_off = if spec.radius <= 18.0 { 9.5 } else if spec.radius > 30.0 { 16.0 } else { 11.0 };
-    let val_off = if spec.radius <= 18.0 { 21.0 } else if spec.radius > 30.0 { 29.0 } else { 24.0 };
-    if spec.compact_horizontal {
-        let tx = dial_center.x + spec.radius + 10.0;
-        painter.text(
-            pos2(tx, rect.center().y - 7.0),
-            Align2::LEFT_CENTER,
-            spec.label,
-            FontId::proportional(11.0),
-            lbl_color,
-        );
-        painter.text(
-            pos2(tx, rect.center().y + 7.5),
-            Align2::LEFT_CENTER,
-            shown_short,
-            FontId::monospace(11.0),
-            val_color,
-        );
-    } else {
-        painter.text(
-            pos2(rect.center().x, dial_center.y + spec.radius + lbl_off),
-            Align2::CENTER_CENTER,
-            spec.label,
-            FontId::proportional(11.0),
-            lbl_color,
-        );
-        painter.text(
-            pos2(rect.center().x, dial_center.y + spec.radius + val_off),
-            Align2::CENTER_CENTER,
-            shown_short,
-            FontId::monospace(val_sz),
-            val_color,
-        );
+    fn enabled(self, enabled: bool) -> Self {
+        Self { enabled, ..self }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_vslider<P: Param>(
-    ui: &mut Ui,
-    rect: Rect,
-    param: &P,
-    setter: &ParamSetter,
-    pal: &Palette,
-    section: &'static str,
-    label: &'static str,
-    help: &'static str,
-    accent: Color32,
-    hover: &mut Option<HoverInfo>,
-) {
-    let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt((section, label)));
-    let track_top = rect.top() + 6.0;
-    let track_bot = rect.bottom() - 34.0;
-    let track_h = (track_bot - track_top).max(28.0);
-    let track_rect = Rect::from_min_max(
-        pos2(rect.center().x - 3.0, track_top),
-        pos2(rect.center().x + 3.0, track_bot),
-    );
-    let hit_rect = Rect::from_min_max(
-        pos2(rect.left() + 2.0, track_top - 4.0),
-        pos2(rect.right() - 2.0, track_bot + 4.0),
-    );
-    let response = child.interact(hit_rect, child.scope_id().with("vslider"), Sense::click_and_drag());
-    let val_str = param.to_string();
-    response.widget_info(|| {
-        WidgetInfo::labeled(Role::Slider, true, format!("{label} {val_str}"))
-    });
-
-    handle_param_drag(&mut child, &response, param, setter, Some(track_h));
-
-    if response.hovered() || response.dragged() {
-        *hover = Some(HoverInfo {
-            section,
-            label,
-            value: val_str.clone(),
-            help,
-            accent,
-        });
-    }
-
-    let painter = child.painter();
-    let norm = param.unmodulated_normalized_value();
-    let thumb_y = track_bot - norm * track_h;
-
-    painter.rect_filled(track_rect, CornerRadius::same(3), pal.well_bg);
-    painter.rect_stroke(track_rect, CornerRadius::same(3), stroke(1.0, pal.well_border), StrokeKind::Inside);
-
-    if norm > 0.01 {
-        let fill = Rect::from_min_max(pos2(track_rect.left() + 1.0, thumb_y), track_rect.max - vec2(1.0, 1.0));
-        painter.rect_filled(fill.expand2(vec2(2.0, 0.0)), CornerRadius::same(3), with_alpha(accent, 34));
-        painter.rect_filled(fill, CornerRadius::same(2), accent);
-    }
-
-    let thumb = Rect::from_center_size(pos2(rect.center().x, thumb_y), vec2(20.0, 8.0));
-    if response.hovered() || response.dragged() {
-        painter.rect_filled(thumb.expand(3.0), CornerRadius::same(4), with_alpha(accent, 42));
-    }
-    painter.rect_filled(thumb, CornerRadius::same(3), pal.knob_inner);
-    painter.rect_stroke(thumb, CornerRadius::same(3), stroke(1.0, blend(accent, Color32::WHITE, 0.45)), StrokeKind::Inside);
-    painter.line_segment(
-        [pos2(thumb.left() + 4.0, thumb_y), pos2(thumb.right() - 4.0, thumb_y)],
-        stroke(1.4, Color32::WHITE),
-    );
-
-    painter.text(
-        pos2(rect.center().x, track_bot + 15.0),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(11.0),
-        pal.text_2,
-    );
-    painter.text(
-        pos2(rect.center().x, track_bot + 27.0),
-        Align2::CENTER_CENTER,
-        compact_val(&val_str),
-        FontId::monospace(11.0),
-        pal.text_1,
-    );
+/// One frame's worth of context for the section drawers.
+struct Panel<'a> {
+    params: &'a VaPirusParams,
+    setter: &'a ParamSetter<'a>,
+    pal: &'a Palette,
+    hover: Option<HoverInfo>,
 }
 
-fn compact_val(raw: &str) -> String {
-    if raw.chars().count() > 7 {
-        raw.replace(' ', "")
-    } else {
-        raw.to_owned()
+impl Panel<'_> {
+    fn hint(&mut self, sec: Section, label: &'static str, value: impl Into<String>, help: &'static str) {
+        self.hover = Some(HoverInfo { section: sec.name, label, value: value.into(), help, accent: sec.accent });
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn draw_segmented<T: Enum + PartialEq + Copy + 'static>(
-    ui: &mut Ui,
-    rect: Rect,
-    param: &EnumParam<T>,
-    setter: &ParamSetter,
-    pal: &Palette,
-    section: &'static str,
-    label: &'static str,
-    help: &'static str,
-    accent: Color32,
-    options: &[(&str, T)],
-    cols: usize,
-    hover: &mut Option<HoverInfo>,
-) {
-    let child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt((section, label)));
-    let painter = child.painter();
-    let rows = options.len().div_ceil(cols).max(1);
-    let gap = 3.0;
-    let cell_w = (rect.width() - gap * (cols as f32 - 1.0)) / cols as f32;
-    let cell_h = (rect.height() - gap * (rows as f32 - 1.0)) / rows as f32;
-    let cur = param.value();
-
-    for (idx, &(opt_lbl, val)) in options.iter().enumerate() {
-        let r_idx = idx / cols;
-        let c_idx = idx % cols;
-        let btn = Rect::from_min_size(
-            pos2(
-                rect.left() + c_idx as f32 * (cell_w + gap),
-                rect.top() + r_idx as f32 * (cell_h + gap),
-            ),
-            vec2(cell_w, cell_h),
-        );
-        let resp = child.interact(btn, child.scope_id().with(idx), Sense::click());
-        let selected = cur == val;
-        resp.widget_info(|| {
-            WidgetInfo::selected(Role::RadioButton, true, selected, format!("{label} {opt_lbl}"))
-        });
-        if resp.clicked() && !selected {
-            setter.begin_set_parameter(param);
-            setter.set_parameter(param, val);
-            setter.end_set_parameter(param);
-        }
-        if resp.hovered() {
-            *hover = Some(HoverInfo {
-                section,
-                label,
-                value: opt_lbl.to_owned(),
-                help,
-                accent,
-            });
-        }
-
-        let cr = CornerRadius::same(5);
-        if selected {
-            painter.rect_filled(btn.expand(1.5), CornerRadius::same(6), with_alpha(accent, 36));
-            painter.rect_filled(btn, cr, blend(pal.well_bg, accent, 0.24));
-            painter.rect_stroke(btn, cr, stroke(1.3, accent), StrokeKind::Inside);
+    fn knob<P: Param>(&mut self, ui: &Ui, rect: Rect, param: &P, k: Knob) {
+        let pal = self.pal;
+        let r = k.size.radius();
+        let center = if k.beside {
+            pos2(rect.left() + r + S4, rect.center().y)
         } else {
-            let bg = if resp.hovered() { with_alpha(accent, 22) } else { pal.well_bg };
-            painter.rect_filled(btn, cr, bg);
-            painter.rect_stroke(btn, cr, stroke(1.0, pal.well_border), StrokeKind::Inside);
-        }
-        painter.text(
-            btn.center(),
-            Align2::CENTER_CENTER,
-            opt_lbl,
-            FontId::proportional(11.0),
-            if selected { pal.text_1 } else { pal.text_2 },
-        );
-    }
-}
-
-fn draw_top_bar(
-    ui: &mut Ui,
-    rect: Rect,
-    params: &VaPirusParams,
-    setter: &ParamSetter,
-    pal: &Palette,
-    ui_state: &mut EditorUiState,
-    hover: &mut Option<HoverInfo>,
-) {
-    let painter = ui.painter();
-    let cr = CornerRadius::same(10);
-    painter.rect_filled(rect, cr, pal.card_bg);
-    painter.rect_stroke(rect, cr, stroke(1.0, pal.card_border), StrokeKind::Inside);
-    // Signature: sunrise line across the top, the four section hues in signal order
-    let line = Rect::from_min_max(pos2(rect.left() + 10.0, rect.top()), pos2(rect.right() - 10.0, rect.top() + 2.0));
-    let stops = [pal.osc, pal.lfo, pal.filter, pal.amp_env];
-    let mut mesh = Mesh::default();
-    for (i, &c) in stops.iter().enumerate() {
-        let x = line.left() + line.width() * i as f32 / (stops.len() - 1) as f32;
-        push_vtx(&mut mesh, pos2(x, line.top()), c);
-        push_vtx(&mut mesh, pos2(x, line.bottom()), c);
-    }
-    for i in 0..stops.len() as u32 - 1 {
-        let b = i * 2;
-        mesh.add_triangle(b, b + 1, b + 3);
-        mesh.add_triangle(b, b + 3, b + 2);
-    }
-    painter.add(Shape::mesh(mesh));
-
-    let title_pos = pos2(rect.left() + 18.0, rect.center().y - 6.0);
-    painter.text(title_pos, Align2::LEFT_CENTER, "VA PIRUS", display_font(20.0), with_alpha(pal.osc, 80));
-    painter.text(title_pos, Align2::LEFT_CENTER, "VA PIRUS", display_font(20.0), pal.text_1);
-    painter.text(
-        pos2(rect.left() + 19.0, rect.center().y + 11.5),
-        Align2::LEFT_CENTER,
-        "EUPHORIC TRANCE SYNTH",
-        FontId::proportional(11.0),
-        pal.osc,
-    );
-
-    // Preset dropdown. The signal-flow map it replaces moved to the help bar.
-    let preset_rect =
-        Rect::from_min_size(pos2(rect.left() + 206.0, rect.center().y - 13.0), vec2(184.0, 26.0));
-    ui_state.preset_btn = Some(preset_rect);
-    let preset_resp = ui.interact(preset_rect, ui.scope_id().with("preset"), Sense::click());
-    if preset_resp.clicked() {
-        ui_state.preset_open = !ui_state.preset_open;
-    }
-    if preset_resp.hovered() {
-        *hover = Some(HoverInfo {
-            section: "PRESET",
-            label: "Preset",
-            value: ui_state
-                .preset
-                .map(|i| PRESETS[i].name.to_owned())
-                .unwrap_or_else(|| "—".to_owned()),
-            help: "Load a factory preset. Every parameter snaps to it; the flow map is on the help bar.",
-            accent: pal.master,
-        });
-    }
-    let open = ui_state.preset_open;
-    let preset_label = match ui_state.preset {
-        Some(i) => format!("{} · {}", PRESETS[i].category, PRESETS[i].name),
-        None => "Preset".to_owned(),
-    };
-    painter.rect_filled(preset_rect, CornerRadius::same(6), pal.well_bg);
-    painter.rect_stroke(
-        preset_rect,
-        CornerRadius::same(6),
-        stroke(
-            1.0,
-            if open || preset_resp.hovered() {
-                pal.master
-            } else {
-                pal.well_border
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        pos2(preset_rect.left() + 10.0, preset_rect.center().y),
-        Align2::LEFT_CENTER,
-        preset_label,
-        FontId::proportional(11.0),
-        pal.text_1,
-    );
-    painter.text(
-        pos2(preset_rect.right() - 12.0, preset_rect.center().y),
-        Align2::RIGHT_CENTER,
-        "▾",
-        FontId::proportional(11.0),
-        if open { pal.master } else { pal.text_2 },
-    );
-
-    // One small cycling button: mood is set once, it does not need prime space
-    let idx = Mood::ALL.iter().position(|&(m, _)| m == ui_state.mood).unwrap_or(0);
-    let name = Mood::ALL[idx].1;
-    let mood_rect = Rect::from_min_size(pos2(rect.left() + 548.0, rect.center().y - 12.0), vec2(84.0, 24.0));
-    let resp = ui.interact(mood_rect, ui.scope_id().with("mood"), Sense::click());
-    if resp.clicked() {
-        ui_state.mood = Mood::ALL[(idx + 1) % Mood::ALL.len()].0;
-    }
-    if resp.hovered() {
-        *hover = Some(HoverInfo {
-            section: "THEME",
-            label: "Mood",
-            value: name.to_owned(),
-            help: "Click to toggle the panel mood between Dawn and Sunrise.",
-            accent: pal.master,
-        });
-    }
-    let p = ui.painter();
-    p.rect_filled(mood_rect, CornerRadius::same(6), pal.well_bg);
-    p.rect_stroke(
-        mood_rect,
-        CornerRadius::same(6),
-        stroke(1.0, if resp.hovered() { pal.master } else { pal.well_border }),
-        StrokeKind::Inside,
-    );
-    p.circle_filled(pos2(mood_rect.left() + 12.0, mood_rect.center().y), 3.5, pal.master);
-    p.text(pos2(mood_rect.left() + 22.0, mood_rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(11.0), pal.text_2);
-
-    ui.painter().text(
-        pos2(rect.left() + 650.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "CHORUS",
-        FontId::proportional(11.0),
-        pal.text_2,
-    );
-    let chorus_rect = Rect::from_min_size(pos2(rect.left() + 698.0, rect.center().y - 12.0), vec2(142.0, 24.0));
-    draw_segmented(
-        ui,
-        chorus_rect,
-        &params.chorus,
-        setter,
-        pal,
-        "MASTER",
-        "Chorus",
-        "Juno-style stereo BBD chorus: I gentle shimmer, II lush width, I+II fast ensemble.",
-        pal.osc,
-        &[
-            ("Off", ChorusMode::Off),
-            ("I", ChorusMode::I),
-            ("II", ChorusMode::II),
-            ("I+II", ChorusMode::IAndII),
-        ],
-        4,
-        hover,
-    );
-
-    let out_rect = Rect::from_min_size(pos2(rect.left() + 850.0, rect.top() + 5.0), vec2(116.0, 46.0));
-    draw_knob(
-        ui,
-        out_rect,
-        &params.gain,
-        setter,
-        pal,
-        KnobSpec {
-            section: "MASTER",
-            label: "Output",
-            help: "Master output level (-36 to +6 dB). Keep peaks out of the red clip zone.",
-            accent: pal.master,
-            radius: 17.0,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: true,
-            value_override: None,
-        },
-        hover,
-    );
-
-    let meter_rect = Rect::from_min_size(pos2(rect.right() - 40.0, rect.top() + 9.0), vec2(26.0, 38.0));
-    draw_peak_meter(ui.painter(), meter_rect, pal, ui_state);
-}
-
-fn draw_peak_meter(painter: &Painter, rect: Rect, pal: &Palette, ui_state: &EditorUiState) {
-    painter.rect_filled(rect, CornerRadius::same(4), pal.well_bg);
-    painter.rect_stroke(rect, CornerRadius::same(4), stroke(1.0, pal.well_border), StrokeKind::Inside);
-
-    let levels = [ui_state.peak_l, ui_state.peak_r];
-    let holds = [ui_state.hold_l, ui_state.hold_r];
-    let bar_w = 7.0;
-    let inner_top = rect.top() + 4.0;
-    let inner_bot = rect.bottom() - 4.0;
-    let inner_h = inner_bot - inner_top;
-
-    let to_norm = |lin: f32| -> f32 {
-        if lin <= 1e-4 {
-            0.0
-        } else {
-            let db = 20.0 * lin.log10();
-            ((db + 48.0) / 48.0).clamp(0.0, 1.0)
-        }
-    };
-
-    for ch in 0..2 {
-        let bx = rect.left() + 4.5 + ch as f32 * (bar_w + 3.0);
-        let n = to_norm(levels[ch]);
-        let h_n = to_norm(holds[ch]);
-        let bar_bg = Rect::from_min_max(pos2(bx, inner_top), pos2(bx + bar_w, inner_bot));
-        painter.rect_filled(bar_bg, CornerRadius::same(2), with_alpha(pal.track_off, 24));
-
-        if n > 0.005 {
-            let y_top = inner_bot - n * inner_h;
-            let bar = Rect::from_min_max(pos2(bx, y_top), pos2(bx + bar_w, inner_bot));
-            let col = if levels[ch] > 1.0 {
-                Color32::from_rgb(255, 76, 110)
-            } else if n > 0.78 {
-                pal.filter
-            } else {
-                pal.osc
-            };
-            painter.rect_filled(bar.expand(1.0), CornerRadius::same(2), with_alpha(col, 38));
-            painter.rect_filled(bar, CornerRadius::same(2), col);
-        }
-        if h_n > 0.02 {
-            let hy = inner_bot - h_n * inner_h;
-            let hcol = if holds[ch] > 1.0 { Color32::from_rgb(255, 90, 120) } else { pal.text_1 };
-            painter.line_segment([pos2(bx, hy), pos2(bx + bar_w, hy)], stroke(1.5, hcol));
-        }
-    }
-}
-
-fn draw_osc_section(
-    ui: &mut Ui,
-    rect: Rect,
-    params: &VaPirusParams,
-    setter: &ParamSetter,
-    pal: &Palette,
-    hover: &mut Option<HoverInfo>,
-) {
-    let body = paint_card(
-        ui.painter(),
-        rect,
-        "OSCILLATORS",
-        "Stack 7 detuned saws, sub & noise for wide trance leads",
-        pal.osc,
-        pal,
-    );
-
-    let o1_wave = params.osc1_wave.value();
-    let o2_wave = params.osc2_wave.value();
-    let any_ss = o1_wave == Osc1Wave::Supersaw || o2_wave == Osc2Wave::Supersaw;
-    let any_pulse = o1_wave == Osc1Wave::Pulse || o2_wave == Osc2Wave::Pulse;
-    let o2_on = params.osc2_level.value() > 0.001;
-
-    let r1 = Rect::from_min_size(body.min, vec2(body.width(), 96.0));
-    ui.painter().text(
-        pos2(r1.left(), r1.top() + 9.0),
-        Align2::LEFT_CENTER,
-        "OSC 1",
-        FontId::proportional(11.0),
-        pal.osc,
-    );
-    draw_segmented(
-        ui,
-        Rect::from_min_size(pos2(r1.left(), r1.top() + 20.0), vec2(96.0, 68.0)),
-        &params.osc1_wave,
-        setter,
-        pal,
-        "OSC",
-        "Osc 1 Wave",
-        "Primary oscillator waveform: 7-voice Supersaw, Saw, or variable Pulse.",
-        pal.osc,
-        &[
-            ("Supersaw", Osc1Wave::Supersaw),
-            ("Saw", Osc1Wave::Saw),
-            ("Pulse", Osc1Wave::Pulse),
-        ],
-        1,
-        hover,
-    );
-
-    let k1_x = r1.left() + 106.0;
-    let k1_w = 78.0;
-    let k1_rect = |i: usize| Rect::from_min_size(pos2(k1_x + i as f32 * k1_w, r1.top() + 4.0), vec2(k1_w, 88.0));
-
-    draw_knob(
-        ui,
-        k1_rect(0),
-        &params.osc1_level,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "Level",
-            help: "Osc 1 output level into the filter.",
-            accent: pal.osc,
-            radius: 21.0,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k1_rect(1),
-        &params.ss_detune,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "Detune",
-            help: "Supersaw pitch spread across the 7 detuned saws.",
-            accent: pal.osc,
-            radius: 21.0,
-            bipolar: false,
-            enabled: any_ss,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k1_rect(2),
-        &params.ss_mix,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "Mix",
-            help: "Balance between center saw and the 6 detuned side saws.",
-            accent: pal.osc,
-            radius: 21.0,
-            bipolar: false,
-            enabled: any_ss,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k1_rect(3),
-        &params.ss_spread,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "Spread",
-            help: "Stereo width of the 7 supersaw voices.",
-            accent: pal.osc,
-            radius: 21.0,
-            bipolar: false,
-            enabled: any_ss,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-
-    let ss_scope = Rect::from_min_max(pos2(k1_x + 4.0 * k1_w + 4.0, r1.top() + 8.0), pos2(r1.right(), r1.bottom() - 8.0));
-    draw_supersaw_scope(ui.painter(), ss_scope, params, pal, any_ss);
-
-    let div_y = r1.bottom() + 4.0;
-    ui.painter().line_segment(
-        [pos2(body.left(), div_y), pos2(body.right(), div_y)],
-        stroke(1.0, with_alpha(pal.osc, 28)),
-    );
-
-    let r2 = Rect::from_min_size(pos2(body.left(), div_y + 6.0), vec2(body.width(), 96.0));
-    ui.painter().text(
-        pos2(r2.left(), r2.top() + 9.0),
-        Align2::LEFT_CENTER,
-        "OSC 2",
-        FontId::proportional(11.0),
-        pal.osc,
-    );
-    draw_segmented(
-        ui,
-        Rect::from_min_size(pos2(r2.left(), r2.top() + 20.0), vec2(96.0, 68.0)),
-        &params.osc2_wave,
-        setter,
-        pal,
-        "OSC",
-        "Osc 2 Wave",
-        "Second oscillator waveform: Saw, Pulse, or a second 7-voice Supersaw (no hard sync).",
-        pal.osc,
-        &[
-            ("Saw", Osc2Wave::Saw),
-            ("Pulse", Osc2Wave::Pulse),
-            ("Supersaw", Osc2Wave::Supersaw),
-        ],
-        1,
-        hover,
-    );
-
-    // Supersaw's seven lanes free-run; a sync control would do nothing
-    if o2_wave != Osc2Wave::Supersaw {
-        draw_segmented(
-            ui,
-            Rect::from_min_size(pos2(r2.left() + 38.0, r2.top()), vec2(58.0, 18.0)),
-            &params.osc2_sync,
-            setter,
-            pal,
-            "OSC",
-            "Osc 2 Sync",
-            "Hard sync: Osc 1 restarts Osc 2's cycle. Sweep Semi or Fine for the classic tearing lead.",
-            pal.osc,
-            &[("Free", OscSync::Free), ("Sync", OscSync::Sync)],
-            2,
-            hover,
-        );
-    }
-
-    let k2_x = r2.left() + 104.0;
-    let k2_w = (r2.right() - k2_x) / 8.0;
-    let k2_rect = |i: usize| Rect::from_min_size(pos2(k2_x + i as f32 * k2_w, r2.top() + 6.0), vec2(k2_w, 86.0));
-
-    draw_knob(
-        ui,
-        k2_rect(0),
-        &params.osc2_level,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "Level",
-            help: "Oscillator 2 mix level (0% skips Osc 2 CPU cost completely).",
-            accent: pal.osc,
-            radius: 17.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k2_rect(1),
-        &params.osc2_semi,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "Semi",
-            help: "Oscillator 2 coarse pitch in semitones (-24 to +24 st, +/-12 for octaves).",
-            accent: pal.osc,
-            radius: 17.5,
-            bipolar: true,
-            enabled: o2_on,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k2_rect(2),
-        &params.osc2_fine,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "Fine",
-            help: "Oscillator 2 fine detune in cents (-100 to +100 ct).",
-            accent: pal.osc,
-            radius: 17.5,
-            bipolar: true,
-            enabled: o2_on,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k2_rect(3),
-        &params.osc2_fm,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "FM",
-            help: "Osc 1 modulates Osc 2's frequency: metallic, bell and growl tones.",
-            accent: pal.osc,
-            radius: 17.5,
-            bipolar: false,
-            enabled: o2_on,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k2_rect(4),
-        &params.pulse_width,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "PW",
-            help: "Duty cycle of Pulse waves (50% = hollow square; lower = nasal/reedy).",
-            accent: pal.osc,
-            radius: 17.5,
-            bipolar: false,
-            enabled: any_pulse,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k2_rect(5),
-        &params.sub_level,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "Sub",
-            help: "Square sub-oscillator one octave below Osc 1 for low-end punch.",
-            accent: pal.osc,
-            radius: 17.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k2_rect(6),
-        &params.noise_level,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "Noise",
-            help: "White noise generator for transient air, plucks, and hi-end shimmer.",
-            accent: pal.osc,
-            radius: 17.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k2_rect(7),
-        &params.drift,
-        setter,
-        pal,
-        KnobSpec {
-            section: "OSC",
-            label: "Drift",
-            help: "Per-voice analog pitch & cutoff tolerance and slow in-note wander.",
-            accent: pal.osc,
-            radius: 17.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-}
-
-fn draw_supersaw_scope(painter: &Painter, rect: Rect, params: &VaPirusParams, pal: &Palette, active: bool) {
-    painter.rect_filled(rect, CornerRadius::same(6), pal.well_bg);
-    painter.rect_stroke(rect, CornerRadius::same(6), stroke(1.0, pal.well_border), StrokeKind::Inside);
-
-    let offsets = [-1.0_f32, -0.57, -0.18, 0.0, 0.18, 0.57, 1.0];
-    let det = params.ss_detune.value();
-    let mix = params.ss_mix.value();
-    let spr = params.ss_spread.value();
-    let col = if active { pal.osc } else { pal.text_dim };
-
-    let cx = rect.center().x;
-    let bot = rect.bottom() - 16.0;
-    let max_h = rect.height() - 28.0;
-    let spread_px = (rect.width() * 0.40) * (0.15 + 0.85 * (det * 0.65 + spr * 0.35));
-
-    painter.line_segment([pos2(rect.left() + 6.0, bot), pos2(rect.right() - 6.0, bot)], stroke(1.0, pal.track_off));
-
-    let center_amp = (1.0 - mix * 0.55).clamp(0.2, 1.0);
-    let side_amp = (0.15 + mix * 0.85).clamp(0.15, 1.0);
-
-    for (i, &off) in offsets.iter().enumerate() {
-        let x = cx + off * spread_px;
-        let h = max_h * if i == 3 { center_amp } else { side_amp };
-        let c = if i == 3 { blend(col, Color32::WHITE, 0.35) } else { col };
-        if active {
-            painter.line_segment([pos2(x, bot), pos2(x, bot - h)], stroke(4.5, with_alpha(c, 32)));
-        }
-        painter.line_segment([pos2(x, bot), pos2(x, bot - h)], stroke(1.8, c));
-        painter.circle_filled(pos2(x, bot - h), 1.8, c);
-    }
-
-    painter.text(
-        pos2(rect.center().x, rect.bottom() - 8.0),
-        Align2::CENTER_CENTER,
-        if active { "7-SAW" } else { "OFF" },
-        FontId::proportional(11.0),
-        if active { pal.text_2 } else { pal.text_dim },
-    );
-}
-
-fn draw_filter_section(
-    ui: &mut Ui,
-    rect: Rect,
-    params: &VaPirusParams,
-    setter: &ParamSetter,
-    pal: &Palette,
-    hover: &mut Option<HoverInfo>,
-) {
-    let body = paint_card(
-        ui.painter(),
-        rect,
-        "FILTER",
-        "Analog ladder filter with bass-keeping resonance",
-        pal.filter,
-        pal,
-    );
-
-    let hero_w = 122.0;
-    let cutoff_rect = Rect::from_min_size(body.min, vec2(hero_w, 138.0));
-    let cutoff_center = pos2(cutoff_rect.center().x, cutoff_rect.top() + 43.0);
-    ui.painter().circle_filled(
-        cutoff_center,
-        46.0,
-        with_alpha(pal.filter, (12.0 + params.resonance.value() * 24.0) as u8),
-    );
-    draw_knob(
-        ui,
-        cutoff_rect,
-        &params.cutoff,
-        setter,
-        pal,
-        KnobSpec {
-            section: "FILTER",
-            label: "Cutoff",
-            help: "Low-pass cutoff frequency (20 Hz to 20 kHz). Sweeping this shapes trance energy.",
-            accent: pal.filter,
-            radius: 36.0,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-
-    let mode_rect = Rect::from_min_size(pos2(body.left() + 4.0, body.top() + 140.0), vec2(hero_w - 8.0, 24.0));
-    draw_segmented(
-        ui,
-        mode_rect,
-        &params.filter_mode,
-        setter,
-        pal,
-        "FILTER",
-        "Mode",
-        "Filter type: LP for classic sweeps, BP for thin plucks, HP for risers, Notch for phaser-like motion.",
-        pal.filter,
-        &[("LP", FilterMode::LowPass), ("BP", FilterMode::BandPass), ("HP", FilterMode::HighPass), ("NT", FilterMode::Notch)],
-        4,
-        hover,
-    );
-    let slope_rect = Rect::from_min_size(pos2(body.left() + 8.0, body.top() + 168.0), vec2(hero_w - 16.0, 26.0));
-    draw_segmented(
-        ui,
-        slope_rect,
-        &params.slope,
-        setter,
-        pal,
-        "FILTER",
-        "Slope",
-        "Filter rolloff steepness: 24 dB/oct for classic punch, 12 dB/oct for airy brightness.",
-        pal.filter,
-        &[("24 dB", Slope::Db24), ("12 dB", Slope::Db12)],
-        2,
-        hover,
-    );
-
-    let gx = body.left() + hero_w + 6.0;
-    let gw = (body.right() - gx) / 4.0;
-    let gh = body.height() * 0.5;
-    let cell = |col: usize, row: usize| {
-        Rect::from_min_size(pos2(gx + col as f32 * gw, body.top() + row as f32 * gh), vec2(gw, gh))
-    };
-
-    draw_knob(
-        ui,
-        cell(0, 0),
-        &params.resonance,
-        setter,
-        pal,
-        KnobSpec {
-            section: "FILTER",
-            label: "Resonance",
-            help: "Boosts frequencies around Cutoff; self-oscillates near maximum.",
-            accent: pal.filter,
-            radius: 20.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        cell(1, 0),
-        &params.bass_comp,
-        setter,
-        pal,
-        KnobSpec {
-            section: "FILTER",
-            label: "Bass Keep",
-            help: "Restores the low-end weight that ladder resonance normally thins out.",
-            accent: pal.filter,
-            radius: 20.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        cell(2, 0),
-        &params.hpf,
-        setter,
-        pal,
-        KnobSpec {
-            section: "FILTER",
-            label: "Low Cut",
-            help: "6 dB pre-filter high-pass (20 Hz to 2 kHz) to clean up sub mud.",
-            accent: pal.filter,
-            radius: 20.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        cell(3, 0),
-        &params.drive,
-        setter,
-        pal,
-        KnobSpec {
-            section: "FILTER",
-            label: "Drive",
-            help: "Pre-filter input gain into the ladder saturation (0 to 24 dB).",
-            accent: pal.filter,
-            radius: 20.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        cell(0, 1),
-        &params.key_track,
-        setter,
-        pal,
-        KnobSpec {
-            section: "FILTER",
-            label: "Key Follow",
-            help: "Shifts Cutoff up with higher MIDI notes so leads stay consistently bright.",
-            accent: pal.filter,
-            radius: 20.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        cell(1, 1),
-        &params.filter_env_amount,
-        setter,
-        pal,
-        KnobSpec {
-            section: "FILTER",
-            label: "Env Depth",
-            help: "How far the Filter Envelope sweeps Cutoff in octaves (-6 to +6 oct).",
-            accent: pal.filter,
-            radius: 20.5,
-            bipolar: true,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        cell(2, 1),
-        &params.vel_cutoff,
-        setter,
-        pal,
-        KnobSpec {
-            section: "FILTER",
-            label: "Vel > Cut",
-            help: "Opens Cutoff brighter on harder-played notes (0 to 4 octaves).",
-            accent: pal.filter,
-            radius: 20.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-
-    let flt_scope = cell(3, 1).shrink2(vec2(3.0, 10.0));
-    draw_filter_scope(ui.painter(), flt_scope, params, pal);
-}
-
-fn draw_filter_scope(painter: &Painter, rect: Rect, params: &VaPirusParams, pal: &Palette) {
-    painter.rect_filled(rect, CornerRadius::same(6), pal.well_bg);
-    painter.rect_stroke(rect, CornerRadius::same(6), stroke(1.0, pal.well_border), StrokeKind::Inside);
-
-    let fc_lp = params.cutoff.value().max(20.0);
-    let fc_hp = params.hpf.value().max(20.0);
-    let res = params.resonance.value();
-    let slope24 = params.slope.value() == Slope::Db24;
-    let q = 0.707 + res * 5.0;
-
-    let n = 44;
-    let mut pts = Vec::with_capacity(n);
-    let base_y = rect.bottom() - 14.0;
-    let top_y = rect.top() + 8.0;
-    let mid_y = rect.top() + rect.height() * 0.44;
-
-    for i in 0..n {
-        let u = i as f32 / (n - 1) as f32;
-        let f = 20.0 * (1000.0_f32).powf(u);
-        let r_hp = f / fc_hp;
-        let hp_mag = r_hp / (1.0 + r_hp * r_hp).sqrt();
-        let r_lp = f / fc_lp;
-        let lp_2 = 1.0 / ((1.0 - r_lp * r_lp).powi(2) + (r_lp / q).powi(2)).sqrt();
-        let mag = hp_mag * if slope24 { lp_2 / (1.0 + r_lp * r_lp) } else { lp_2 };
-        let db = 20.0 * mag.max(1e-4).log10();
-        let y = (mid_y - db * 1.4).clamp(top_y, base_y);
-        pts.push(pos2(rect.left() + 4.0 + u * (rect.width() - 8.0), y));
-    }
-
-    painter.line_segment(
-        [pos2(rect.left() + 4.0, mid_y), pos2(rect.right() - 4.0, mid_y)],
-        stroke(1.0, with_alpha(pal.track_off, 28)),
-    );
-    paint_glow_polyline(painter, &pts, pal.filter, 1.8);
-    painter.text(
-        pos2(rect.center().x, rect.bottom() - 6.5),
-        Align2::CENTER_CENTER,
-        "CURVE",
-        FontId::proportional(11.0),
-        pal.text_2,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_adsr_scope(
-    painter: &Painter,
-    rect: Rect,
-    a_ms: f32,
-    d_ms: f32,
-    s: f32,
-    r_ms: f32,
-    accent: Color32,
-    pal: &Palette,
-) {
-    painter.rect_filled(rect, CornerRadius::same(6), pal.well_bg);
-    painter.rect_stroke(rect, CornerRadius::same(6), stroke(1.0, pal.well_border), StrokeKind::Inside);
-
-    let pad = 6.0;
-    let w = rect.width() - pad * 2.0;
-    let h = rect.height() - pad * 2.0;
-    let x0 = rect.left() + pad;
-    let y0 = rect.bottom() - pad;
-
-    let time_frac = |ms: f32, max_ms: f32| -> f32 { (ms / max_ms).clamp(0.0, 1.0).powf(0.4) };
-    let a_w = (0.04 + 0.24 * time_frac(a_ms, 5000.0)) * w;
-    let d_w = (0.06 + 0.26 * time_frac(d_ms, 10000.0)) * w;
-    let s_w = 0.20 * w;
-    let r_w = (0.06 + 0.26 * time_frac(r_ms, 10000.0)) * w;
-    let total = (a_w + d_w + s_w + r_w).max(1.0);
-    let scale = w / total;
-
-    let xa = x0 + a_w * scale;
-    let xd = xa + d_w * scale;
-    let xs = xd + s_w * scale;
-    let xr = xs + r_w * scale;
-    let ys = y0 - s.clamp(0.0, 1.0) * h;
-
-    let mut pts = Vec::with_capacity(34);
-    for i in 0..=10 {
-        let t = i as f32 / 10.0;
-        let lvl = (1.3 - 1.3 * (1.0 - t * 0.77).powf(2.0)).clamp(0.0, 1.0);
-        pts.push(pos2(x0 + (xa - x0) * t, y0 - lvl * h));
-    }
-    for i in 1..=10 {
-        let t = i as f32 / 10.0;
-        let lvl = s + (1.0 - s) * (-4.6 * t).exp();
-        pts.push(pos2(xa + (xd - xa) * t, y0 - lvl * h));
-    }
-    pts.push(pos2(xs, ys));
-    for i in 1..=10 {
-        let t = i as f32 / 10.0;
-        let lvl = s * (-4.6 * t).exp();
-        pts.push(pos2(xs + (xr - xs) * t, y0 - lvl * h));
-    }
-
-    let mut mesh = Mesh::default();
-    let top_col = with_alpha(accent, 64);
-    let bot_col = with_alpha(accent, 6);
-    for seg in pts.windows(2) {
-        let (p0, p1) = (seg[0], seg[1]);
-        let b0 = pos2(p0.x, y0);
-        let b1 = pos2(p1.x, y0);
-        let v0 = push_vtx(&mut mesh, p0, top_col);
-        let v1 = push_vtx(&mut mesh, p1, top_col);
-        let v2 = push_vtx(&mut mesh, b1, bot_col);
-        let v3 = push_vtx(&mut mesh, b0, bot_col);
-        mesh.add_triangle(v0, v1, v2);
-        mesh.add_triangle(v0, v2, v3);
-    }
-    painter.add(Shape::mesh(mesh));
-    paint_glow_polyline(painter, &pts, accent, 1.8);
-
-    for p in [pos2(xa, y0 - h), pos2(xd, ys), pos2(xs, ys)] {
-        painter.circle_filled(p, 2.4, blend(accent, Color32::WHITE, 0.45));
-    }
-}
-
-fn draw_filter_env_section(
-    ui: &mut Ui,
-    rect: Rect,
-    params: &VaPirusParams,
-    setter: &ParamSetter,
-    pal: &Palette,
-    hover: &mut Option<HoverInfo>,
-) {
-    let body = paint_card(
-        ui.painter(),
-        rect,
-        "FILTER ENV",
-        "Sweeps cutoff per note",
-        pal.flt_env,
-        pal,
-    );
-
-    let scope = Rect::from_min_size(body.min, vec2(body.width(), 58.0));
-    draw_adsr_scope(
-        ui.painter(),
-        scope,
-        params.flt_attack.value(),
-        params.flt_decay.value(),
-        params.flt_sustain.value(),
-        params.flt_release.value(),
-        pal.flt_env,
-        pal,
-    );
-
-    let sl_top = scope.bottom() + 6.0;
-    let sl_h = body.bottom() - sl_top;
-    let sw = body.width() / 4.0;
-    let sl_rect = |i: usize| Rect::from_min_size(pos2(body.left() + i as f32 * sw, sl_top), vec2(sw, sl_h));
-
-    draw_vslider(ui, sl_rect(0), &params.flt_attack, setter, pal, "FILTER ENV", "Attack", "Time for filter envelope to reach peak.", pal.flt_env, hover);
-    draw_vslider(ui, sl_rect(1), &params.flt_decay, setter, pal, "FILTER ENV", "Decay", "Time for filter envelope to fall to Sustain.", pal.flt_env, hover);
-    draw_vslider(ui, sl_rect(2), &params.flt_sustain, setter, pal, "FILTER ENV", "Sustain", "Held filter envelope level while key is pressed.", pal.flt_env, hover);
-    draw_vslider(ui, sl_rect(3), &params.flt_release, setter, pal, "FILTER ENV", "Release", "Fade time after key release.", pal.flt_env, hover);
-}
-
-fn draw_amp_env_section(
-    ui: &mut Ui,
-    rect: Rect,
-    params: &VaPirusParams,
-    setter: &ParamSetter,
-    pal: &Palette,
-    hover: &mut Option<HoverInfo>,
-) {
-    let body = paint_card(
-        ui.painter(),
-        rect,
-        "AMP ENV",
-        "Shapes volume from snap to tail",
-        pal.amp_env,
-        pal,
-    );
-
-    let scope = Rect::from_min_size(body.min, vec2(body.width(), 58.0));
-    draw_adsr_scope(
-        ui.painter(),
-        scope,
-        params.amp_attack.value(),
-        params.amp_decay.value(),
-        params.amp_sustain.value(),
-        params.amp_release.value(),
-        pal.amp_env,
-        pal,
-    );
-
-    let sl_top = scope.bottom() + 6.0;
-    let sl_h = body.bottom() - sl_top;
-    let sw = body.width() / 4.0;
-    let sl_rect = |i: usize| Rect::from_min_size(pos2(body.left() + i as f32 * sw, sl_top), vec2(sw, sl_h));
-
-    draw_vslider(ui, sl_rect(0), &params.amp_attack, setter, pal, "AMP ENV", "Attack", "Volume fade-in time (0-3 ms for crisp plucks).", pal.amp_env, hover);
-    draw_vslider(ui, sl_rect(1), &params.amp_decay, setter, pal, "AMP ENV", "Decay", "Time to fall from peak volume to Sustain.", pal.amp_env, hover);
-    draw_vslider(ui, sl_rect(2), &params.amp_sustain, setter, pal, "AMP ENV", "Sustain", "Held volume while key is down (0% for plucks).", pal.amp_env, hover);
-    draw_vslider(ui, sl_rect(3), &params.amp_release, setter, pal, "AMP ENV", "Release", "Volume tail after releasing the key.", pal.amp_env, hover);
-}
-
-fn draw_lfo_scope(painter: &Painter, rect: Rect, shape: LfoShape, pal: &Palette) {
-    painter.rect_filled(rect, CornerRadius::same(6), pal.well_bg);
-    painter.rect_stroke(rect, CornerRadius::same(6), stroke(1.0, pal.well_border), StrokeKind::Inside);
-
-    let mid_y = rect.center().y;
-    painter.line_segment(
-        [pos2(rect.left() + 6.0, mid_y), pos2(rect.right() - 6.0, mid_y)],
-        stroke(1.0, with_alpha(pal.track_off, 32)),
-    );
-
-    let pad = 7.0;
-    let w = rect.width() - pad * 2.0;
-    let amp = rect.height() * 0.34;
-    let steps = 64;
-    let mut pts = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let y_norm = match shape {
-            LfoShape::Sine => (2.0 * PI * t).sin(),
-            LfoShape::Triangle => 1.0 - 4.0 * (t - 0.5).abs(),
-            LfoShape::Saw => 1.0 - 2.0 * t,
-            LfoShape::Square => {
-                if t < 0.5 { 1.0 } else { -1.0 }
-            }
+            pos2(rect.center().x, rect.top() + r + 2.0)
         };
-        pts.push(pos2(rect.left() + pad + t * w, mid_y - y_norm * amp));
-    }
-    paint_glow_polyline(painter, &pts, pal.lfo, 1.8);
-}
+        let hit = if k.beside { rect } else { Rect::from_center_size(center, vec2(r, r) * 2.0 + vec2(S4, S4)) };
+        // Parameter names are unique, labels are not: both oscillators have a "Level"
+        let response = ui.interact(hit, ui.scope_id().with(("knob", param.name())), Sense::click_and_drag());
+        handle_param_input(ui, &response, param, self.setter, None);
+        let shown = k.value.unwrap_or_else(|| param.to_string());
+        response.widget_info(|| {
+            WidgetInfo::labeled(Role::Slider, k.enabled, format!("{} {} {}", k.sec.name, k.label, shown))
+        });
 
-fn draw_lfo_section(
-    ui: &mut Ui,
-    rect: Rect,
-    params: &VaPirusParams,
-    setter: &ParamSetter,
-    pal: &Palette,
-    hover: &mut Option<HoverInfo>,
-) {
-    let body = paint_card(
-        ui.painter(),
-        rect,
-        "LFO",
-        "Pitch, filter, PWM & trance gate",
-        pal.lfo,
-        pal,
-    );
+        let active = response.dragged();
+        let hot = active || response.hovered();
+        let focus = response.has_focus();
+        if hot || focus {
+            self.hint(k.sec, k.label, shown.clone(), k.help);
+        }
 
-    let left_w = 166.0;
-    draw_segmented(
-        ui,
-        Rect::from_min_size(body.min, vec2(left_w, 24.0)),
-        &params.lfo_shape,
-        setter,
-        pal,
-        "LFO",
-        "Shape",
-        "LFO waveform shape (Square + Gate creates classic 1/16 trance gating).",
-        pal.lfo,
-        &[
-            ("Sin", LfoShape::Sine),
-            ("Tri", LfoShape::Triangle),
-            ("Saw", LfoShape::Saw),
-            ("Sqr", LfoShape::Square),
-        ],
-        4,
-        hover,
-    );
+        let painter = ui.painter();
+        let norm = param.unmodulated_normalized_value();
+        let (a0, sweep) = (0.75 * PI, 1.5 * PI);
+        let a_val = a0 + sweep * norm;
+        let a_from = if k.bipolar { a0 + sweep * 0.5 } else { a0 };
+        let width = if k.size == Size::Hero { 4.0 } else { 2.5 };
+        let color = match (k.enabled, hot) {
+            (false, _) => pal.text_dim,
+            (true, true) => blend(k.sec.accent, Color32::WHITE, 0.25),
+            (true, false) => k.sec.accent,
+        };
+        paint_arc(painter, center, r, a0, a0 + sweep, Stroke::new(width, pal.track));
+        // Glow marks the hero and the control under the hand, nothing else
+        if k.enabled && (k.size == Size::Hero || hot) {
+            paint_arc(painter, center, r, a_from, a_val, Stroke::new(width * 2.5, with_alpha(color, if active { 80 } else { 44 })));
+        }
+        paint_arc(painter, center, r, a_from, a_val, Stroke::new(width, color));
 
-    draw_segmented(
-        ui,
-        Rect::from_min_size(pos2(body.left(), body.top() + 29.0), vec2(left_w, 46.0)),
-        &params.lfo_sync,
-        setter,
-        pal,
-        "LFO",
-        "Sync",
-        "Locks LFO to host tempo/bar position (overrides manual Rate).",
-        pal.lfo,
-        &[
-            ("Free", LfoSync::Off),
-            ("1/1", LfoSync::Bar),
-            ("1/2", LfoSync::Half),
-            ("1/4", LfoSync::Quarter),
-            ("1/8", LfoSync::Eighth),
-            ("1/16", LfoSync::Sixteenth),
-        ],
-        3,
-        hover,
-    );
-
-    let lfo_scope = Rect::from_min_size(pos2(body.left() + left_w + 8.0, body.top()), vec2(body.width() - left_w - 8.0, 75.0));
-    draw_lfo_scope(ui.painter(), lfo_scope, params.lfo_shape.value(), pal);
-
-    let synced = params.lfo_sync.value() != LfoSync::Off;
-    let ky = body.top() + 94.0;
-    let kw = body.width() / 5.0;
-    let kh = body.bottom() - ky;
-    let kr = |i: usize| Rect::from_min_size(pos2(body.left() + i as f32 * kw, ky), vec2(kw, kh));
-
-    let sync_str = params.lfo_sync.to_string();
-    draw_knob(
-        ui,
-        kr(0),
-        &params.lfo_rate,
-        setter,
-        pal,
-        KnobSpec {
-            section: "LFO",
-            label: "Rate",
-            help: "Free-running LFO frequency (0.05 to 20 Hz). Disabled when Sync is active.",
-            accent: pal.lfo,
-            radius: 16.5,
-            bipolar: false,
-            enabled: !synced,
-            compact_horizontal: false,
-            value_override: synced.then_some(sync_str.as_str()),
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        kr(1),
-        &params.lfo_pitch,
-        setter,
-        pal,
-        KnobSpec {
-            section: "LFO",
-            label: "Pitch",
-            help: "Vibrato depth applied to both oscillators (0 to 12 st).",
-            accent: pal.lfo,
-            radius: 16.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        kr(2),
-        &params.lfo_cutoff,
-        setter,
-        pal,
-        KnobSpec {
-            section: "LFO",
-            label: "Cutoff",
-            help: "Filter cutoff wobble depth in octaves (0 to 4 oct).",
-            accent: pal.lfo,
-            radius: 16.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        kr(3),
-        &params.lfo_pwm,
-        setter,
-        pal,
-        KnobSpec {
-            section: "LFO",
-            label: "PWM",
-            help: "Modulates Pulse Width for moving chorus-like pulse leads.",
-            accent: pal.lfo,
-            radius: 16.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        kr(4),
-        &params.lfo_amp,
-        setter,
-        pal,
-        KnobSpec {
-            section: "LFO",
-            label: "Gate",
-            help: "LFO-to-amplitude depth: 100% with Square & 1/16 sync creates a trance gate.",
-            accent: pal.lfo,
-            radius: 16.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-}
-
-fn draw_play_section(
-    ui: &mut Ui,
-    rect: Rect,
-    params: &VaPirusParams,
-    setter: &ParamSetter,
-    pal: &Palette,
-    hover: &mut Option<HoverInfo>,
-) {
-    let body = paint_card(
-        ui.painter(),
-        rect,
-        "PLAY",
-        "Voicing, glide & velocity",
-        pal.play,
-        pal,
-    );
-
-    draw_segmented(
-        ui,
-        Rect::from_min_size(body.min, vec2(body.width(), 24.0)),
-        &params.voice_mode,
-        setter,
-        pal,
-        "PLAY",
-        "Voice Mode",
-        "Poly plays up to 16-voice chords; Mono Legato glides without retriggering.",
-        pal.play,
-        &[("Poly", VoiceMode::Poly), ("Mono Legato", VoiceMode::Mono)],
-        2,
-        hover,
-    );
-
-    let ky = body.top() + 26.0;
-    let kw = body.width() * 0.5;
-    let kh = (body.bottom() - ky) * 0.5;
-    let cell = |c: usize, r: usize| Rect::from_min_size(pos2(body.left() + c as f32 * kw, ky + r as f32 * kh), vec2(kw, kh));
-
-    draw_knob(
-        ui,
-        cell(0, 0),
-        &params.glide,
-        setter,
-        pal,
-        KnobSpec {
-            section: "PLAY",
-            label: "Glide",
-            help: "Portamento pitch slide time between notes (0 to 2000 ms).",
-            accent: pal.play,
-            radius: 16.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        cell(1, 0),
-        &params.vel_amp,
-        setter,
-        pal,
-        KnobSpec {
-            section: "PLAY",
-            label: "Amp Vel",
-            help: "How strongly MIDI note velocity controls note loudness.",
-            accent: pal.play,
-            radius: 16.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        cell(0, 1),
-        &params.bend_range,
-        setter,
-        pal,
-        KnobSpec {
-            section: "PLAY",
-            label: "Bend Range",
-            help: "Pitch wheel range in semitones (0 to 24 st).",
-            accent: pal.play,
-            radius: 16.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        cell(1, 1),
-        &params.wheel_vibrato,
-        setter,
-        pal,
-        KnobSpec {
-            section: "PLAY",
-            label: "Mod Vibrato",
-            help: "Maximum pitch vibrato depth added by the MIDI mod wheel (CC 1).",
-            accent: pal.play,
-            radius: 16.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-}
-
-fn draw_delay_section(
-    ui: &mut Ui,
-    rect: Rect,
-    params: &VaPirusParams,
-    setter: &ParamSetter,
-    pal: &Palette,
-    hover: &mut Option<HoverInfo>,
-) {
-    let body = paint_card(
-        ui.painter(),
-        rect,
-        "DELAY",
-        "Tempo-synced echoes after the chorus",
-        pal.fx,
-        pal,
-    );
-    let sel_w = 286.0;
-    ui.painter().text(
-        pos2(body.left(), body.top() + 5.0),
-        Align2::LEFT_CENTER,
-        "TIME",
-        FontId::proportional(11.0),
-        pal.text_2,
-    );
-    draw_segmented(
-        ui,
-        Rect::from_min_size(pos2(body.left(), body.top() + 12.0), vec2(sel_w, 24.0)),
-        &params.delay_time,
-        setter,
-        pal,
-        "DELAY",
-        "Time",
-        "Echo length locked to host tempo; dotted 1/8 is the trance classic.",
-        pal.fx,
-        &[
-            ("1/16", DelayTime::Sixteenth),
-            ("1/8", DelayTime::Eighth),
-            ("1/8D", DelayTime::EighthD),
-            ("1/4", DelayTime::Quarter),
-            ("1/4D", DelayTime::QuarterD),
-            ("1/2", DelayTime::Half),
-            ("1/2D", DelayTime::HalfD),
-        ],
-        7,
-        hover,
-    );
-    ui.painter().text(
-        pos2(body.left(), body.top() + 47.0),
-        Align2::LEFT_CENTER,
-        "MODE",
-        FontId::proportional(11.0),
-        pal.text_2,
-    );
-    draw_segmented(
-        ui,
-        Rect::from_min_size(pos2(body.left(), body.top() + 54.0), vec2(sel_w, 22.0)),
-        &params.delay_mode,
-        setter,
-        pal,
-        "DELAY",
-        "Mode",
-        "Ping-Pong bounces repeats left and right; Stereo keeps channels apart.",
-        pal.fx,
-        &[("Stereo", DelayMode::Stereo), ("Ping-Pong", DelayMode::PingPong)],
-        2,
-        hover,
-    );
-
-    let on = params.delay_mix.value() > 0.001;
-    let kx = body.left() + sel_w + 10.0;
-    let kw = (body.right() - kx) / 3.0;
-    let k_rect = |i: usize| Rect::from_min_size(pos2(kx + i as f32 * kw, body.top()), vec2(kw, body.height()));
-    draw_knob(
-        ui,
-        k_rect(0),
-        &params.delay_mix,
-        setter,
-        pal,
-        KnobSpec {
-            section: "DELAY",
-            label: "Mix",
-            help: "Dry/wet blend of the echoes; 0% turns the delay off.",
-            accent: pal.fx,
-            radius: 17.5,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k_rect(1),
-        &params.delay_feedback,
-        setter,
-        pal,
-        KnobSpec {
-            section: "DELAY",
-            label: "Feedback",
-            help: "How much of each echo feeds the next repeat (up to 90%).",
-            accent: pal.fx,
-            radius: 17.5,
-            bipolar: false,
-            enabled: on,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k_rect(2),
-        &params.delay_tone,
-        setter,
-        pal,
-        KnobSpec {
-            section: "DELAY",
-            label: "Tone",
-            help: "Low-pass in the feedback path: repeats darken as they fade.",
-            accent: pal.fx,
-            radius: 17.5,
-            bipolar: false,
-            enabled: on,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-}
-
-fn draw_reverb_section(
-    ui: &mut Ui,
-    rect: Rect,
-    params: &VaPirusParams,
-    setter: &ParamSetter,
-    pal: &Palette,
-    hover: &mut Option<HoverInfo>,
-) {
-    let body = paint_card(
-        ui.painter(),
-        rect,
-        "REVERB",
-        "Lush algorithmic tail after the delay",
-        pal.fx,
-        pal,
-    );
-    let on = params.reverb_mix.value() > 0.001;
-    let kw = body.width() / 4.0;
-    let k_rect = |i: usize| Rect::from_min_size(pos2(body.left() + i as f32 * kw, body.top()), vec2(kw, body.height()));
-    draw_knob(
-        ui,
-        k_rect(0),
-        &params.reverb_mix,
-        setter,
-        pal,
-        KnobSpec {
-            section: "REVERB",
-            label: "Mix",
-            help: "Dry/wet blend of the reverb; 0% turns the reverb off.",
-            accent: pal.fx,
-            radius: 18.0,
-            bipolar: false,
-            enabled: true,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k_rect(1),
-        &params.reverb_decay,
-        setter,
-        pal,
-        KnobSpec {
-            section: "REVERB",
-            label: "Decay",
-            help: "Tail length (RT60): short rooms to long, lush halls, 0.2 to 12 s.",
-            accent: pal.fx,
-            radius: 18.0,
-            bipolar: false,
-            enabled: on,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k_rect(2),
-        &params.reverb_tone,
-        setter,
-        pal,
-        KnobSpec {
-            section: "REVERB",
-            label: "Tone",
-            help: "High-frequency damping in the tank: lower values give a darker tail.",
-            accent: pal.fx,
-            radius: 18.0,
-            bipolar: false,
-            enabled: on,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-    draw_knob(
-        ui,
-        k_rect(3),
-        &params.reverb_predelay,
-        setter,
-        pal,
-        KnobSpec {
-            section: "REVERB",
-            label: "Pre-Delay",
-            help: "Silent gap before the reverb blooms; keeps the dry attack crisp.",
-            accent: pal.fx,
-            radius: 18.0,
-            bipolar: false,
-            enabled: on,
-            compact_horizontal: false,
-            value_override: None,
-        },
-        hover,
-    );
-}
-
-fn draw_help_bar(painter: &Painter, rect: Rect, pal: &Palette, hover: Option<&HoverInfo>) {
-    let cr = CornerRadius::same(8);
-    painter.rect_filled(rect, cr, pal.card_bg);
-    painter.rect_stroke(rect, cr, stroke(1.0, pal.card_border), StrokeKind::Inside);
-
-    if let Some(info) = hover {
-        painter.circle_filled(pos2(rect.left() + 14.0, rect.center().y), 4.0, info.accent);
-        let badge = format!("[{}] {}  {}", info.section, info.label, info.value);
-        let badge_w = painter
-            .layout_no_wrap(badge.clone(), FontId::proportional(11.0), pal.text_1)
-            .size()
-            .x;
-        painter.text(
-            pos2(rect.left() + 26.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            badge,
-            FontId::proportional(11.0),
-            pal.text_1,
+        let cap = r - width - 3.0;
+        paint_glow(painter, center + vec2(2.0, 4.0), cap * 1.25, pal.shade, 230);
+        let (light, dark) = if k.enabled { (pal.knob_light, pal.knob_dark) } else { (pal.track, pal.knob_dark) };
+        paint_disc(painter, center, cap, blend(dark, light, if hot { 0.5 } else { 0.3 }), |a| {
+            // Brightest towards the light at the top left (-135 degrees)
+            blend(dark, light, 0.5 + 0.5 * (a + 0.75 * PI).cos())
+        });
+        painter.circle_stroke(center, cap, Stroke::new(1.0, pal.shade));
+        let dir = vec2(a_val.cos(), a_val.sin());
+        painter.line_segment(
+            [center + dir * cap * 0.4, center + dir * (cap - 2.0)],
+            Stroke::new(if k.size == Size::Hero { 3.0 } else { 2.0 }, if k.enabled { pal.text_1 } else { pal.text_dim }),
         );
-        painter.text(
-            pos2(rect.left() + 36.0 + badge_w, rect.center().y),
-            Align2::LEFT_CENTER,
-            format!("—  {}", info.help),
-            FontId::proportional(11.0),
-            pal.text_2,
-        );
-    } else {
-        painter.circle_filled(pos2(rect.left() + 14.0, rect.center().y), 3.5, with_alpha(pal.osc, 140));
-        painter.text(
-            pos2(rect.left() + 26.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            "Hover any control for a quick tip  ·  Drag vertically to adjust  ·  Shift+Drag for fine control  ·  Double-click to reset",
-            FontId::proportional(11.0),
-            pal.text_2,
-        );
+        if focus {
+            paint_focus(painter, hit, pal);
+        }
+
+        let (label_c, value_c) = if k.enabled { (pal.text_2, pal.text_1) } else { (pal.text_dim, pal.text_dim) };
+        let label_c = if hot { pal.text_1 } else { label_c };
+        let value_size = if k.size == Size::Hero { TITLE } else { TEXT };
+        let (pos, align, line) = if k.beside {
+            (pos2(center.x + r + S8, center.y - 7.0), Align2::LEFT_CENTER, 14.0)
+        } else {
+            (pos2(center.x, center.y + r + 10.0), Align2::CENTER_CENTER, 14.0)
+        };
+        text(painter, pos, align, k.label, label_c);
+        value(painter, pos + vec2(0.0, line), align, compact_val(&shown), value_size, value_c);
     }
 
-    // The signal-flow map lives here; the top bar hosts the preset dropdown. Drawn last and
-    // right-aligned, so a hovered help text on the left never collides with it.
-    let flow = ["OSC", "FILTER", "AMP", "CHORUS", "DELAY", "REVERB", "OUT"];
-    let mut fx = rect.right() - 12.0;
-    for (idx, &name) in flow.iter().enumerate().rev() {
-        let r = painter.text(
-            pos2(fx, rect.center().y),
-            Align2::RIGHT_CENTER,
-            name,
-            FontId::proportional(11.0),
-            pal.text_dim,
+    fn slider<P: Param>(&mut self, ui: &Ui, rect: Rect, param: &P, sec: Section, label: &'static str, help: &'static str) {
+        let pal = self.pal;
+        let track = Rect::from_min_max(
+            pos2(rect.center().x - 3.0, rect.top() + S8),
+            pos2(rect.center().x + 3.0, rect.bottom() - 36.0),
         );
-        fx = r.left() - 6.0;
-        if idx > 0 {
-            let a = painter.text(
-                pos2(fx, rect.center().y),
-                Align2::RIGHT_CENTER,
-                "›",
-                FontId::proportional(12.0),
-                pal.text_dim,
-            );
-            fx = a.left() - 6.0;
+        let hit = Rect::from_center_size(track.center(), vec2(BTN.max(rect.width() - S8), track.height() + S12));
+        let response = ui.interact(hit, ui.scope_id().with(("slider", param.name())), Sense::click_and_drag());
+        handle_param_input(ui, &response, param, self.setter, Some(track.height()));
+        let shown = param.to_string();
+        response.widget_info(|| WidgetInfo::labeled(Role::Slider, true, format!("{} {label} {shown}", sec.name)));
+
+        let hot = response.dragged() || response.hovered();
+        if hot || response.has_focus() {
+            self.hint(sec, label, shown.clone(), help);
+        }
+
+        let painter = ui.painter();
+        let color = if hot { blend(sec.accent, Color32::WHITE, 0.25) } else { sec.accent };
+        let y = track.bottom() - param.unmodulated_normalized_value() * track.height();
+        paint_well(painter, track, pal);
+        painter.rect_filled(Rect::from_min_max(pos2(track.left() + 1.5, y), track.max - vec2(1.5, 1.0)), CornerRadius::same(1), color);
+        let thumb = Rect::from_center_size(pos2(track.center().x, y), vec2(24.0, S12));
+        paint_raised(painter, thumb, R_SMALL, blend(pal.knob_dark, pal.knob_light, if hot { 0.8 } else { 0.45 }), pal);
+        painter.hline((thumb.left() + S4)..=(thumb.right() - S4), y, Stroke::new(1.5, pal.text_1));
+        if response.has_focus() {
+            paint_focus(painter, hit, pal);
+        }
+
+        let label_pos = pos2(rect.center().x, rect.bottom() - 21.0);
+        text(painter, label_pos, Align2::CENTER_CENTER, label, if hot { pal.text_1 } else { pal.text_2 });
+        value(painter, label_pos + vec2(0.0, 14.0), Align2::CENTER_CENTER, compact_val(&shown), TEXT, pal.text_1);
+    }
+
+    /// One row of radio buttons. Selection changes fill, border and text, not only colour.
+    #[allow(clippy::too_many_arguments)]
+    fn segmented<T: Enum + PartialEq + Copy + 'static>(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        param: &EnumParam<T>,
+        sec: Section,
+        label: &'static str,
+        help: &'static str,
+        enabled: bool,
+        options: &[(&'static str, T)],
+    ) {
+        let pal = self.pal;
+        let painter = ui.painter();
+        paint_well(painter, rect, pal);
+        for (idx, &(name, val)) in options.iter().enumerate() {
+            let hit = col(rect, idx, options.len());
+            let response = ui.interact(hit, ui.scope_id().with(("segment", param.name(), idx)), Sense::click());
+            let mut selected = param.value() == val;
+            if response.clicked() && !selected {
+                self.setter.begin_set_parameter(param);
+                self.setter.set_parameter(param, val);
+                self.setter.end_set_parameter(param);
+                selected = true;
+                ui.ctx().request_repaint();
+            }
+            response.widget_info(|| {
+                WidgetInfo::selected(Role::RadioButton, enabled, selected, format!("{} {label} {name}", sec.name))
+            });
+            let hot = response.hovered();
+            if hot || response.has_focus() {
+                self.hint(sec, label, name, help);
+            }
+
+            let btn = hit.shrink(2.0);
+            let accent = if enabled { sec.accent } else { pal.text_dim };
+            if selected {
+                let fill = blend(pal.button, accent, if response.is_pointer_button_down_on() { 0.4 } else { 0.22 });
+                paint_raised(painter, btn, R_SMALL, fill, pal);
+                painter.rect_stroke(btn, R_SMALL, Stroke::new(1.0, accent), StrokeKind::Inside);
+            } else if hot {
+                painter.rect_filled(btn, R_SMALL, if response.is_pointer_button_down_on() { pal.edge } else { pal.button });
+            }
+            if response.has_focus() {
+                paint_focus(painter, btn, pal);
+            }
+            let color = match (enabled, selected || hot) {
+                (false, _) => pal.text_dim,
+                (true, true) => pal.text_1,
+                (true, false) => pal.text_2,
+            };
+            text(painter, btn.center(), Align2::CENTER_CENTER, name, color);
         }
     }
-}
 
-/// Popup list of factory presets, opened by the dropdown in the top bar. Drawn last so it sits
-/// on top of the sections it overlaps.
-fn draw_preset_menu(
-    ui: &mut Ui,
-    full: Rect,
-    ui_state: &mut EditorUiState,
-    params: &VaPirusParams,
-    setter: &ParamSetter,
-    pal: &Palette,
-) {
-    // 30 presets at 17px would push the popup into the top bar; 16px keeps it on the panel
-    let row_h = 16.0;
-    let header_h = 15.0;
-    let pad = 7.0;
-    let menu_w = 190.0;
-    let mut header_count = 0usize;
-    let mut prev_cat: Option<&str> = None;
-    for p in PRESETS {
-        if prev_cat != Some(p.category) {
-            header_count += 1;
-            prev_cat = Some(p.category);
+    /// Returns the preset button, which anchors the popup menu.
+    fn top_bar(&mut self, ui: &Ui, rect: Rect, state: &mut EditorUiState) -> Rect {
+        let pal = self.pal;
+        let master = Section { name: "MASTER", accent: pal.amp };
+        let painter = ui.painter();
+        paint_raised(painter, rect, R_CARD, pal.card, pal);
+        // Signature: a thin sunrise along the top, the section hues in signal order
+        let line = Rect::from_min_max(rect.min + vec2(S8, 0.0), pos2(rect.right() - S8, rect.top() + 2.0));
+        let stops = [pal.osc, pal.util, pal.filter, pal.amp];
+        let mut mesh = Mesh::default();
+        for (i, &c) in stops.iter().enumerate() {
+            let x = line.left() + line.width() * i as f32 / (stops.len() - 1) as f32;
+            push_vtx(&mut mesh, pos2(x, line.top()), c);
+            push_vtx(&mut mesh, pos2(x, line.bottom()), c);
         }
-    }
-    let menu_h = header_count as f32 * header_h + PRESETS.len() as f32 * row_h + pad * 2.0;
-    let menu_rect = Rect::from_min_size(
-        pos2(
-            ui_state.preset_btn.map(|b| b.left()).unwrap_or(menu_w * -0.5 + full.center().x),
-            (ui_state
-                .preset_btn
-                .map(|b| b.bottom() + 4.0)
-                .unwrap_or(full.top()))
-            .min(full.bottom() - menu_h - 8.0),
-        ),
-        vec2(menu_w, menu_h),
-    );
+        for b in [0, 2, 4] {
+            mesh.add_triangle(b, b + 1, b + 3);
+            mesh.add_triangle(b, b + 3, b + 2);
+        }
+        painter.add(Shape::mesh(mesh));
 
-    if ui_state.preset_open {
-        let clicked = ui.input(|i| i.pointer.any_click());
-        if clicked {
-            let outside = ui
-                .input(|i| i.pointer.interact_pos())
-                .map(|p| {
-                    !menu_rect.contains(p)
-                        && !ui_state.preset_btn.map(|b| b.contains(p)).unwrap_or(false)
-                })
-                .unwrap_or(true);
-            if outside {
-                ui_state.preset_open = false;
+        let left = rect.left() + S12;
+        painter.text(pos2(left, rect.top() + 23.0), Align2::LEFT_CENTER, "VA PIRUS", display_font(BRAND), pal.text_1);
+        text(painter, pos2(left, rect.top() + 42.0), Align2::LEFT_CENTER, "Euphoric trance synth", pal.text_dim);
+
+        let row = |x: f32, w: f32| at(rect, x, S12, w, BTN);
+        let preset_rect = row(168.0, 232.0);
+        let resp = ui.interact(preset_rect, ui.scope_id().with("preset"), Sense::click());
+        let name = state.preset.map_or("Choose a preset", |i| PRESETS[i].name);
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Preset {name}")));
+        if resp.clicked() {
+            state.preset_open = !state.preset_open;
+            ui.ctx().request_repaint();
+        }
+        if resp.hovered() || resp.has_focus() {
+            self.hint(Section { name: "PRESET", ..master }, "Preset", name, "Load a factory preset. Every parameter snaps to it.");
+        }
+        let lit = state.preset_open || resp.hovered();
+        paint_raised(painter, preset_rect, R_SMALL, if lit { pal.edge } else { pal.button }, pal);
+        if resp.has_focus() {
+            paint_focus(painter, preset_rect, pal);
+        }
+        text(painter, pos2(preset_rect.left() + S12, preset_rect.center().y), Align2::LEFT_CENTER, name, pal.text_1);
+        let c = pos2(preset_rect.right() - S16, preset_rect.center().y);
+        let tip = if state.preset_open { -2.5 } else { 2.5 };
+        painter.add(Shape::line(
+            vec![c + vec2(-S4, -tip), c + vec2(0.0, tip), c + vec2(S4, -tip)],
+            Stroke::new(1.5, if lit { pal.text_1 } else { pal.text_2 }),
+        ));
+
+        let idx = Mood::ALL.iter().position(|&(m, _)| m == state.mood).unwrap_or(0);
+        let mood_name = Mood::ALL[idx].1;
+        let mood_rect = row(412.0, 84.0);
+        let resp = ui.interact(mood_rect, ui.scope_id().with("mood"), Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Mood {mood_name}")));
+        if resp.clicked() {
+            state.mood = Mood::ALL[(idx + 1) % Mood::ALL.len()].0;
+            ui.ctx().request_repaint();
+        }
+        if resp.hovered() || resp.has_focus() {
+            self.hint(Section { name: "THEME", ..master }, "Mood", mood_name, "Click to toggle the panel mood between Dawn and Sunrise.");
+        }
+        paint_raised(painter, mood_rect, R_SMALL, if resp.hovered() { pal.edge } else { pal.button }, pal);
+        if resp.has_focus() {
+            paint_focus(painter, mood_rect, pal);
+        }
+        painter.circle_filled(pos2(mood_rect.left() + S16, mood_rect.center().y), 3.5, pal.horizon);
+        text(painter, pos2(mood_rect.left() + 28.0, mood_rect.center().y), Align2::LEFT_CENTER, mood_name, pal.text_2);
+
+        let chorus = row(604.0, 176.0);
+        text(painter, pos2(chorus.left() - S8, chorus.center().y), Align2::RIGHT_CENTER, "Chorus", pal.text_2);
+        self.segmented(
+            ui, chorus, &self.params.chorus, Section { name: "MASTER", accent: pal.util }, "Chorus",
+            "Juno-style stereo BBD chorus: I gentle shimmer, II lush width, I+II fast ensemble.",
+            true,
+            &[("Off", ChorusMode::Off), ("I", ChorusMode::I), ("II", ChorusMode::II), ("I+II", ChorusMode::IAndII)],
+        );
+
+        let output = Knob::new(master, Size::Utility, "Output", "Master output level (-36 to +6 dB). Lower it when CLIP lights up.");
+        self.knob(ui, at(rect, 796.0, S8, 108.0, 40.0), &self.params.gain, Knob { beside: true, ..output });
+        self.meter(ui, at(rect, 912.0, S12, rect.width() - 912.0 - S12, BTN), master, state);
+        preset_rect
+    }
+
+    fn meter(&mut self, ui: &Ui, rect: Rect, sec: Section, state: &mut EditorUiState) {
+        let pal = self.pal;
+        let (bars, readout) = rect.split_left_right_at_x(rect.right() - 52.0);
+        let bars = bars.with_max_x(bars.right() - S8);
+        let painter = ui.painter();
+        for ch in 0..2 {
+            let bar = at(bars, 0.0, 6.0 + ch as f32 * S12, bars.width(), S8);
+            paint_well(painter, bar, pal);
+            let inner = bar.shrink(1.5);
+            let x = |lin: f32| inner.left() + inner.width() * meter_norm(lin);
+            // Level reads in the quiet hue; only the last 6 dB turn warm
+            for (from, to, color) in [(0.0, 0.5, pal.util), (0.5, 1.0, pal.amp)] {
+                let end = x(state.peak[ch].min(to));
+                if end > x(from) {
+                    painter.rect_filled(Rect::from_x_y_ranges(x(from)..=end, inner.y_range()), CornerRadius::ZERO, color);
+                }
+            }
+            if state.hold[ch] > 0.0 {
+                let color = if state.hold[ch] > 1.0 { pal.clip } else { pal.text_1 };
+                painter.vline(x(state.hold[ch]), inner.y_range(), Stroke::new(1.5, color));
             }
         }
-    }
-    if !ui_state.preset_open {
-        return;
+
+        let resp = ui.interact(readout, ui.scope_id().with("clip"), Sense::click());
+        if resp.clicked() && state.clipped {
+            state.clipped = false;
+            ui.ctx().request_repaint();
+        }
+        let hold = state.hold[0].max(state.hold[1]);
+        let level = if hold > 0.0 { format!("{:.1}", to_db(hold)) } else { "-inf".to_owned() };
+        let shown = if state.clipped { "CLIP" } else { level.as_str() };
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Peak {shown}")));
+        if resp.hovered() || resp.has_focus() {
+            self.hint(sec, "Peak", format!("{level} dBFS"), "Highest recent output peak. CLIP stays lit after an over; click to clear it.");
+        }
+        if state.clipped {
+            painter.rect_filled(readout, R_SMALL, pal.clip);
+        } else {
+            paint_well(painter, readout, pal);
+        }
+        if resp.has_focus() {
+            paint_focus(painter, readout, pal);
+        }
+        value(painter, readout.center(), Align2::CENTER_CENTER, shown, TEXT, if state.clipped { pal.shade } else { pal.text_1 });
     }
 
-    let painter = ui.painter();
-    painter.rect_filled(menu_rect, CornerRadius::same(8), pal.card_bg);
-    painter.rect_stroke(
-        menu_rect,
-        CornerRadius::same(8),
-        stroke(1.0, pal.card_border),
-        StrokeKind::Inside,
-    );
+    fn osc(&mut self, ui: &Ui, rect: Rect) {
+        let (p, pal) = (self.params, self.pal);
+        let sec = Section { name: "OSCILLATORS", accent: pal.osc };
+        let body = paint_card(ui.painter(), rect, true, sec, "7-saw stack, second oscillator, sub and noise", false, pal);
 
-    let mut y = menu_rect.top() + pad;
-    let mut category_shown = "";
-    for (idx, preset) in PRESETS.iter().enumerate() {
-        if category_shown != preset.category {
-            category_shown = preset.category;
-            painter.text(
-                pos2(menu_rect.left() + 10.0, y + header_h * 0.5),
-                Align2::LEFT_CENTER,
-                category_shown.to_uppercase(),
-                FontId::proportional(10.0),
-                pal.master,
-            );
-            y += header_h;
-        }
-        let row_rect = Rect::from_min_max(
-            pos2(menu_rect.left() + 3.0, y),
-            pos2(menu_rect.right() - 3.0, y + row_h),
+        let (o1, o2) = (p.osc1_wave.value(), p.osc2_wave.value());
+        let any_ss = o1 == Osc1Wave::Supersaw || o2 == Osc2Wave::Supersaw;
+        let any_pulse = o1 == Osc1Wave::Pulse || o2 == Osc2Wave::Pulse;
+        let o2_on = p.osc2_level.value() > 0.001;
+        let left_w = 192.0;
+        let knobs = body.with_min_x(body.left() + left_w + S12);
+
+        text(ui.painter(), body.min + vec2(0.0, S8), Align2::LEFT_CENTER, "Osc 1", pal.text_1);
+        self.segmented(
+            ui, at(body, 0.0, S16 + S4, left_w, BTN), &p.osc1_wave, sec, "Osc 1 Wave",
+            "Primary oscillator waveform: 7-voice Supersaw, Saw, or variable Pulse.",
+            true,
+            &[("Supersaw", Osc1Wave::Supersaw), ("Saw", Osc1Wave::Saw), ("Pulse", Osc1Wave::Pulse)],
         );
-        let selected = ui_state.preset == Some(idx);
-        let resp = ui.interact(row_rect, ui.scope_id().with(("preset_row", idx)), Sense::click());
-        if resp.clicked() {
-            preset.apply(params, setter);
-            ui_state.preset = Some(idx);
-            ui_state.preset_open = false;
+        paint_supersaw_scope(ui.painter(), at(body, 0.0, 60.0, left_w, 56.0), p, pal, any_ss);
+
+        let hero = at(knobs, 0.0, S4, 128.0, Size::Hero.height());
+        self.knob(ui, hero, &p.ss_detune, Knob::new(sec, Size::Hero, "Detune", "Supersaw pitch spread across the 7 detuned saws.").enabled(any_ss));
+        // Standard dials share the hero's centre line
+        let mid = S4 + Size::Hero.radius() - Size::Standard.radius();
+        let rest = at(knobs, 128.0, mid, knobs.width() - 128.0, Size::Standard.height());
+        self.knob(ui, col(rest, 0, 3), &p.ss_mix, Knob::new(sec, Size::Standard, "Mix", "Balance between center saw and the 6 detuned side saws.").enabled(any_ss));
+        self.knob(ui, col(rest, 1, 3), &p.ss_spread, Knob::new(sec, Size::Standard, "Spread", "Stereo width of the 7 supersaw voices.").enabled(any_ss));
+        self.knob(ui, col(rest, 2, 3), &p.osc1_level, Knob::new(sec, Size::Standard, "Level", "Osc 1 output level into the filter."));
+
+        let y2 = 128.0;
+        ui.painter().hline(body.x_range(), body.top() + y2 - S4, Stroke::new(1.0, pal.edge));
+        let name = text(ui.painter(), body.min + vec2(0.0, y2 + S8), Align2::LEFT_CENTER, "Osc 2", if o2_on { pal.text_1 } else { pal.text_2 });
+        if !o2_on {
+            text(ui.painter(), pos2(name.right() + S8, name.center().y), Align2::LEFT_CENTER, "OFF: raise Level", pal.text_dim);
         }
-        if resp.hovered() || selected {
-            painter.rect_filled(
-                row_rect,
-                CornerRadius::same(4),
-                with_alpha(pal.master, if selected { 40 } else { 22 }),
-            );
-        }
-        painter.text(
-            pos2(menu_rect.left() + 10.0, row_rect.center().y),
-            Align2::LEFT_CENTER,
-            preset.name,
-            FontId::proportional(11.0),
-            if selected { pal.text_1 } else { pal.text_2 },
+        self.segmented(
+            ui, at(body, 0.0, y2 + S16 + S4, left_w, BTN), &p.osc2_wave, sec, "Osc 2 Wave",
+            "Second oscillator waveform: Saw, Pulse, or a second 7-voice Supersaw (no hard sync).",
+            o2_on,
+            &[("Supersaw", Osc2Wave::Supersaw), ("Saw", Osc2Wave::Saw), ("Pulse", Osc2Wave::Pulse)],
         );
-        y += row_h;
+        // Supersaw's seven lanes free-run, so sync greys out there
+        self.segmented(
+            ui, at(body, 0.0, y2 + S16 + S4 + BTN + S4, left_w, BTN), &p.osc2_sync, sec, "Osc 2 Sync",
+            "Hard sync: Osc 1 restarts Osc 2's cycle. Sweep Semi or Fine for the classic tearing lead.",
+            o2_on && o2 != Osc2Wave::Supersaw,
+            &[("Free run", OscSync::Free), ("Hard sync", OscSync::Sync)],
+        );
+
+        let row = at(knobs, 0.0, y2 + S12, knobs.width(), Size::Utility.height());
+        let util = |label, help| Knob::new(sec, Size::Utility, label, help);
+        self.knob(ui, col(row, 0, 8), &p.osc2_semi, util("Semi", "Oscillator 2 coarse pitch in semitones (-24 to +24 st, +/-12 for octaves).").bipolar().enabled(o2_on));
+        self.knob(ui, col(row, 1, 8), &p.osc2_fine, util("Fine", "Oscillator 2 fine detune in cents (-100 to +100 ct).").bipolar().enabled(o2_on));
+        self.knob(ui, col(row, 2, 8), &p.osc2_fm, util("FM", "Osc 1 modulates Osc 2's frequency: metallic, bell and growl tones.").enabled(o2_on));
+        self.knob(ui, col(row, 3, 8), &p.pulse_width, util("PW", "Duty cycle of Pulse waves (50% = hollow square; lower = nasal/reedy).").enabled(any_pulse));
+        self.knob(ui, col(row, 4, 8), &p.osc2_level, util("Level", "Oscillator 2 mix level (0% skips Osc 2 CPU cost completely)."));
+        self.knob(ui, col(row, 5, 8), &p.sub_level, util("Sub", "Square sub-oscillator one octave below Osc 1 for low-end punch."));
+        self.knob(ui, col(row, 6, 8), &p.noise_level, util("Noise", "White noise generator for transient air, plucks, and hi-end shimmer."));
+        self.knob(ui, col(row, 7, 8), &p.drift, util("Drift", "Per-voice analog pitch & cutoff tolerance and slow in-note wander."));
+        // Osc 2's own controls end at Level; sub, noise and drift belong to the whole voice
+        ui.painter().vline(col(row, 5, 8).left(), (row.top() + S8)..=(row.bottom() - S8), Stroke::new(1.0, pal.edge));
+    }
+
+    fn filter(&mut self, ui: &Ui, rect: Rect) {
+        let (p, pal) = (self.params, self.pal);
+        let sec = Section { name: "FILTER", accent: pal.filter };
+        let body = paint_card(ui.painter(), rect, true, sec, "4-pole ladder with bass-keeping resonance", false, pal);
+
+        let hero_w = 148.0;
+        self.knob(
+            ui, at(body, 0.0, S4, hero_w, Size::Hero.height()), &p.cutoff,
+            Knob::new(sec, Size::Hero, "Cutoff", "Filter cutoff frequency (20 Hz to 20 kHz). Sweeping this shapes trance energy."),
+        );
+        self.segmented(
+            ui, at(body, 0.0, 128.0, hero_w, BTN), &p.filter_mode, sec, "Mode",
+            "LP for classic sweeps, BP for thin plucks, HP for risers, Notch for phaser-like motion.",
+            true,
+            &[("LP", FilterMode::LowPass), ("BP", FilterMode::BandPass), ("HP", FilterMode::HighPass), ("NT", FilterMode::Notch)],
+        );
+        self.segmented(
+            ui, at(body, 0.0, 128.0 + BTN + S4, hero_w, BTN), &p.slope, sec, "Slope",
+            "Rolloff steepness: 24 dB/oct for classic punch, 12 dB/oct for airy brightness. Notch has one shape.",
+            p.filter_mode.value() != FilterMode::Notch,
+            &[("24 dB", Slope::Db24), ("12 dB", Slope::Db12)],
+        );
+
+        let right = body.with_min_x(body.left() + hero_w + S12);
+        paint_filter_scope(ui.painter(), at(right, 0.0, 0.0, right.width(), 64.0), p, pal);
+        let grid_y = 64.0 + S8;
+        let row_h = Size::Utility.height() + S4;
+        self.knob(
+            ui, at(right, 0.0, grid_y + (row_h * 2.0 - Size::Standard.height()) * 0.5, 80.0, Size::Standard.height()), &p.resonance,
+            Knob::new(sec, Size::Standard, "Resonance", "Boosts frequencies around Cutoff; self-oscillates near maximum."),
+        );
+        let row = |i: usize| at(right, 80.0, grid_y + i as f32 * row_h, right.width() - 80.0, Size::Utility.height());
+        let util = |label, help| Knob::new(sec, Size::Utility, label, help);
+        self.knob(ui, col(row(0), 0, 3), &p.filter_env_amount, util("Env Depth", "How far the Filter Envelope sweeps Cutoff in octaves (-6 to +6 oct).").bipolar());
+        self.knob(ui, col(row(0), 1, 3), &p.key_track, util("Key Follow", "Shifts Cutoff up with higher MIDI notes so leads stay consistently bright."));
+        self.knob(ui, col(row(0), 2, 3), &p.vel_cutoff, util("Vel > Cut", "Opens Cutoff brighter on harder-played notes (0 to 4 octaves)."));
+        self.knob(ui, col(row(1), 0, 3), &p.drive, util("Drive", "Pre-filter input gain into the ladder saturation (0 to 24 dB)."));
+        self.knob(ui, col(row(1), 1, 3), &p.hpf, util("Low Cut", "6 dB pre-filter high-pass (20 Hz to 2 kHz) to clean up sub mud."));
+        self.knob(ui, col(row(1), 2, 3), &p.bass_comp, util("Bass Keep", "Restores the low-end weight that ladder resonance normally thins out."));
+    }
+
+    fn envelope(&mut self, ui: &Ui, body: Rect, sec: Section, adsr: [&FloatParam; 4], help: [&'static str; 4]) {
+        let [a, d, s, r] = adsr.map(|p| p.value());
+        paint_adsr_scope(ui.painter(), at(body, 0.0, 0.0, body.width(), 48.0), [a, d, s, r], sec.accent, self.pal);
+        let sliders = body.with_min_y(body.top() + 48.0 + S8);
+        for (i, label) in ["Attack", "Decay", "Sustain", "Release"].into_iter().enumerate() {
+            self.slider(ui, col(sliders, i, 4), adsr[i], sec, label, help[i]);
+        }
+    }
+
+    fn filter_env(&mut self, ui: &Ui, rect: Rect) {
+        let p = self.params;
+        let sec = Section { name: "FILTER ENV", accent: self.pal.filter };
+        let body = paint_card(ui.painter(), rect, false, sec, "Sweeps Cutoff per note", false, self.pal);
+        self.envelope(ui, body, sec, [&p.flt_attack, &p.flt_decay, &p.flt_sustain, &p.flt_release], [
+            "Time for filter envelope to reach peak.",
+            "Time for filter envelope to fall to Sustain.",
+            "Held filter envelope level while key is pressed.",
+            "Fade time after key release.",
+        ]);
+    }
+
+    fn amp_env(&mut self, ui: &Ui, rect: Rect) {
+        let p = self.params;
+        let sec = Section { name: "AMP ENV", accent: self.pal.amp };
+        let body = paint_card(ui.painter(), rect, false, sec, "Shapes the volume", false, self.pal);
+        self.envelope(ui, body, sec, [&p.amp_attack, &p.amp_decay, &p.amp_sustain, &p.amp_release], [
+            "Volume fade-in time (0-3 ms for crisp plucks).",
+            "Time to fall from peak volume to Sustain.",
+            "Held volume while key is down (0% for plucks).",
+            "Volume tail after releasing the key.",
+        ]);
+    }
+
+    fn lfo(&mut self, ui: &Ui, rect: Rect) {
+        let (p, pal) = (self.params, self.pal);
+        let sec = Section { name: "LFO", accent: pal.util };
+        let body = paint_card(ui.painter(), rect, false, sec, "Vibrato, wobble, PWM and trance gate", false, pal);
+
+        let shape_w = 184.0;
+        let row_h = BTN + S8;
+        self.segmented(
+            ui, at(body, 0.0, 0.0, shape_w, row_h), &p.lfo_shape, sec, "Shape",
+            "LFO waveform shape (Square + Gate creates classic 1/16 trance gating).",
+            true,
+            &[("Sine", LfoShape::Sine), ("Tri", LfoShape::Triangle), ("Saw", LfoShape::Saw), ("Sqr", LfoShape::Square)],
+        );
+        paint_lfo_scope(ui.painter(), at(body, shape_w + S8, 0.0, body.width() - shape_w - S8, row_h), p.lfo_shape.value(), pal);
+        self.segmented(
+            ui, at(body, 0.0, row_h + S8, body.width(), row_h), &p.lfo_sync, sec, "Sync",
+            "Locks LFO to host tempo/bar position (overrides manual Rate).",
+            true,
+            &[
+                ("Free", LfoSync::Off),
+                ("1/1", LfoSync::Bar),
+                ("1/2", LfoSync::Half),
+                ("1/4", LfoSync::Quarter),
+                ("1/8", LfoSync::Eighth),
+                ("1/16", LfoSync::Sixteenth),
+            ],
+        );
+
+        let synced = p.lfo_sync.value() != LfoSync::Off;
+        let row = body.with_min_y(body.bottom() - Size::Utility.height());
+        let util = |label, help| Knob::new(sec, Size::Utility, label, help);
+        let rate = util("Rate", "Free-running LFO frequency (0.05 to 20 Hz). Disabled when Sync is active.").enabled(!synced);
+        self.knob(ui, col(row, 0, 5), &p.lfo_rate, Knob { value: synced.then(|| p.lfo_sync.to_string()), ..rate });
+        self.knob(ui, col(row, 1, 5), &p.lfo_pitch, util("Pitch", "Vibrato depth applied to both oscillators (0 to 12 st)."));
+        self.knob(ui, col(row, 2, 5), &p.lfo_cutoff, util("Cutoff", "Filter cutoff wobble depth in octaves (0 to 4 oct)."));
+        self.knob(ui, col(row, 3, 5), &p.lfo_pwm, util("PWM", "Modulates Pulse Width for moving chorus-like pulse leads."));
+        self.knob(ui, col(row, 4, 5), &p.lfo_amp, util("Gate", "LFO-to-amplitude depth: 100% with Square & 1/16 sync creates a trance gate."));
+    }
+
+    fn play(&mut self, ui: &Ui, rect: Rect) {
+        let p = self.params;
+        let sec = Section { name: "PLAY", accent: self.pal.util };
+        let body = paint_card(ui.painter(), rect, false, sec, "Voicing, glide, velocity", false, self.pal);
+        self.segmented(
+            ui, at(body, 0.0, 0.0, body.width(), BTN), &p.voice_mode, sec, "Voice Mode",
+            "Poly plays up to 16-voice chords; Mono Legato glides without retriggering.",
+            true,
+            &[("Poly", VoiceMode::Poly), ("Mono Legato", VoiceMode::Mono)],
+        );
+        let pitch = Size::Utility.height() + S4;
+        let row = |i: usize| at(body, 0.0, BTN + S4 + i as f32 * pitch, body.width(), Size::Utility.height());
+        let util = |label, help| Knob::new(sec, Size::Utility, label, help);
+        self.knob(ui, col(row(0), 0, 2), &p.glide, util("Glide", "Portamento pitch slide time between notes (0 to 2000 ms)."));
+        self.knob(ui, col(row(0), 1, 2), &p.vel_amp, util("Amp Vel", "How strongly MIDI note velocity controls note loudness."));
+        self.knob(ui, col(row(1), 0, 2), &p.bend_range, util("Bend Range", "Pitch wheel range in semitones (0 to 24 st)."));
+        self.knob(ui, col(row(1), 1, 2), &p.wheel_vibrato, util("Mod Vibrato", "Maximum pitch vibrato depth added by the MIDI mod wheel (CC 1)."));
+    }
+
+    fn delay(&mut self, ui: &Ui, rect: Rect) {
+        let (p, pal) = (self.params, self.pal);
+        let on = p.delay_mix.value() > 0.001;
+        let sec = Section { name: "DELAY", accent: pal.util };
+        let body = paint_card(ui.painter(), rect, false, sec, "Tempo-synced echoes after the chorus", !on, pal);
+        let (label_w, sel_w) = (40.0, 308.0);
+        for (i, label) in ["Time", "Mode"].into_iter().enumerate() {
+            let y = S4 + i as f32 * (BTN + S8) + BTN * 0.5;
+            text(ui.painter(), body.min + vec2(0.0, y), Align2::LEFT_CENTER, label, pal.text_2);
+        }
+        self.segmented(
+            ui, at(body, label_w, S4, sel_w, BTN), &p.delay_time, sec, "Time",
+            "Echo length locked to host tempo; dotted 1/8 is the trance classic.",
+            on,
+            &[
+                ("1/16", DelayTime::Sixteenth),
+                ("1/8", DelayTime::Eighth),
+                ("1/8D", DelayTime::EighthD),
+                ("1/4", DelayTime::Quarter),
+                ("1/4D", DelayTime::QuarterD),
+                ("1/2", DelayTime::Half),
+                ("1/2D", DelayTime::HalfD),
+            ],
+        );
+        self.segmented(
+            ui, at(body, label_w, S4 + BTN + S8, sel_w, BTN), &p.delay_mode, sec, "Mode",
+            "Ping-Pong bounces repeats left and right; Stereo keeps channels apart.",
+            on,
+            &[("Stereo", DelayMode::Stereo), ("Ping-Pong", DelayMode::PingPong)],
+        );
+        let row = at(body, label_w + sel_w + S12, S8, body.width() - label_w - sel_w - S12, Size::Utility.height());
+        let util = |label, help| Knob::new(sec, Size::Utility, label, help);
+        self.knob(ui, col(row, 0, 3), &p.delay_mix, util("Mix", "Dry/wet blend of the echoes; 0% turns the delay off."));
+        self.knob(ui, col(row, 1, 3), &p.delay_feedback, util("Feedback", "How much of each echo feeds the next repeat (up to 90%).").enabled(on));
+        self.knob(ui, col(row, 2, 3), &p.delay_tone, util("Tone", "Low-pass in the feedback path: repeats darken as they fade.").enabled(on));
+    }
+
+    fn reverb(&mut self, ui: &Ui, rect: Rect) {
+        let p = self.params;
+        let on = p.reverb_mix.value() > 0.001;
+        let sec = Section { name: "REVERB", accent: self.pal.util };
+        let body = paint_card(ui.painter(), rect, false, sec, "Lush algorithmic tail after the delay", !on, self.pal);
+        let row = at(body, 0.0, S8, body.width(), Size::Utility.height());
+        let util = |label, help| Knob::new(sec, Size::Utility, label, help);
+        self.knob(ui, col(row, 0, 4), &p.reverb_mix, util("Mix", "Dry/wet blend of the reverb; 0% turns the reverb off."));
+        self.knob(ui, col(row, 1, 4), &p.reverb_decay, util("Decay", "Tail length (RT60): short rooms to long, lush halls, 0.2 to 12 s.").enabled(on));
+        self.knob(ui, col(row, 2, 4), &p.reverb_tone, util("Tone", "High-frequency damping in the tank: lower values give a darker tail.").enabled(on));
+        self.knob(ui, col(row, 3, 4), &p.reverb_predelay, util("Pre-Delay", "Silent gap before the reverb blooms; keeps the dry attack crisp.").enabled(on));
+    }
+
+    fn help_bar(&self, painter: &Painter, rect: Rect) {
+        let pal = self.pal;
+        paint_raised(painter, rect, R_SMALL, pal.card, pal);
+        let y = rect.center().y;
+        let start = pos2(rect.left() + S12, y);
+        let used = if let Some(info) = &self.hover {
+            painter.circle_filled(start + vec2(3.0, 0.0), 3.0, info.accent);
+            let name = text(painter, start + vec2(S16, 0.0), Align2::LEFT_CENTER, format!("{} · {}", info.section, info.label), pal.text_1);
+            let val = value(painter, pos2(name.right() + S8, y), Align2::LEFT_CENTER, &info.value, TEXT, info.accent);
+            text(painter, pos2(val.right() + S12, y), Align2::LEFT_CENTER, info.help, pal.text_2)
+        } else {
+            text(
+                painter, start, Align2::LEFT_CENTER,
+                "Hover a control for help  ·  Drag to adjust  ·  Shift for fine steps  ·  Double-click to reset  ·  Tab and arrows work too",
+                pal.text_2,
+            )
+        };
+
+        // Signal-flow map, right-aligned; it gives way to a long help line
+        let flow = "OSC  ›  FILTER  ›  AMP  ›  CHORUS  ›  DELAY  ›  REVERB  ›  OUT";
+        let galley = painter.layout_no_wrap(flow.to_owned(), FontId::proportional(TEXT), pal.text_dim);
+        let x = rect.right() - S12 - galley.size().x;
+        if x > used.right() + S16 {
+            painter.galley(pos2(x, y - galley.size().y * 0.5), galley, pal.text_dim);
+        }
+    }
+
+    /// Popup grid of factory presets under the top-bar button, drawn over the sections.
+    fn preset_menu(&mut self, ui: &Ui, button: Rect, state: &mut EditorUiState) {
+        if !state.preset_open {
+            return;
+        }
+        let pal = self.pal;
+        let cols = 3;
+        let rows = PRESETS.len().div_ceil(cols);
+        let (cell_w, pad) = (152.0, S8);
+        let menu = Rect::from_min_size(
+            button.left_bottom() + vec2(0.0, S4),
+            vec2(cell_w * cols as f32 + pad * 2.0, rows as f32 * BTN + pad * 2.0),
+        );
+        let outside = ui.input(|i| {
+            i.key_pressed(Key::Escape)
+                || (i.pointer.any_click()
+                    && i.pointer.interact_pos().is_none_or(|p| !menu.contains(p) && !button.contains(p)))
+        });
+        if outside {
+            state.preset_open = false;
+            ui.ctx().request_repaint();
+            return;
+        }
+
+        // Covers the controls underneath so the padding can't be clicked through
+        ui.interact(menu, ui.scope_id().with("preset_menu"), Sense::click_and_drag());
+        let painter = ui.painter();
+        painter.rect_filled(menu.expand(S4).translate(vec2(2.0, S4)), R_CARD, with_alpha(pal.shade, 140));
+        paint_raised(painter, menu, R_CARD, pal.menu, pal);
+        for (idx, preset) in PRESETS.iter().enumerate() {
+            let cell = at(menu, pad + (idx / rows) as f32 * cell_w, pad + (idx % rows) as f32 * BTN, cell_w, BTN);
+            let resp = ui.interact(cell, ui.scope_id().with(("preset_row", idx)), Sense::click());
+            let selected = state.preset == Some(idx);
+            resp.widget_info(|| WidgetInfo::selected(Role::MenuItemRadio, true, selected, preset.name));
+            if resp.clicked() {
+                preset.apply(self.params, self.setter);
+                state.preset = Some(idx);
+                state.preset_open = false;
+                ui.ctx().request_repaint();
+            }
+            let hot = resp.hovered() || resp.has_focus();
+            if hot {
+                let sec = Section { name: "PRESET", accent: pal.amp };
+                self.hint(sec, preset.category, preset.name, "Click to load. Every parameter snaps to the preset.");
+            }
+            let row = cell.shrink(1.0);
+            if selected || hot {
+                painter.rect_filled(row, R_SMALL, if hot { pal.edge } else { pal.button });
+            }
+            if selected {
+                let mark = Rect::from_min_max(row.min + vec2(0.0, S8), pos2(row.left() + 3.0, row.bottom() - S8));
+                painter.rect_filled(mark, CornerRadius::same(1), pal.amp);
+            }
+            if resp.has_focus() {
+                paint_focus(painter, row, pal);
+            }
+            text(painter, pos2(row.left() + S12, row.center().y), Align2::LEFT_CENTER, preset.name, if selected || hot { pal.text_1 } else { pal.text_2 });
+        }
     }
 }
 
+/// The panel's signature: seven saws as sun rays over a horizon. Detune and Spread open the fan,
+/// Mix trades the centre ray against the six side rays.
+fn paint_supersaw_scope(painter: &Painter, rect: Rect, params: &VaPirusParams, pal: &Palette, active: bool) {
+    paint_well(painter, rect, pal);
+    let (detune, mix, spread) = (params.ss_detune.value(), params.ss_mix.value(), params.ss_spread.value());
+    let sun = pos2(rect.center().x, rect.bottom() - S12);
+    let color = if active { pal.osc } else { pal.text_dim };
+    if active {
+        paint_glow(&painter.with_clip_rect(rect.with_max_y(sun.y).shrink2(vec2(1.0, 0.0))), sun, 40.0, pal.horizon, 90);
+    }
+    let fan = 0.15 + 1.2 * (0.65 * detune + 0.35 * spread);
+    let (inner, reach) = (S12, sun.y - rect.top() - S12 - S4);
+    for (i, off) in [-1.0_f32, -0.57, -0.18, 0.0, 0.18, 0.57, 1.0].into_iter().enumerate() {
+        let center = i == 3;
+        let len = reach * if center { 1.0 - 0.55 * mix } else { 0.15 + 0.85 * mix };
+        let dir = vec2((off * fan).sin(), -(off * fan).cos());
+        let c = if center { blend(color, Color32::WHITE, 0.5) } else { color };
+        painter.line_segment([sun + dir * inner, sun + dir * (inner + len)], Stroke::new(2.0, c));
+    }
+    let core = if active { pal.horizon } else { pal.text_dim };
+    painter.with_clip_rect(rect.with_max_y(sun.y)).circle_filled(sun, S8, core);
+    painter.hline((rect.left() + S8)..=(rect.right() - S8), sun.y, Stroke::new(1.0, blend(pal.well, core, 0.6)));
+}
+
+fn paint_filter_scope(painter: &Painter, rect: Rect, params: &VaPirusParams, pal: &Palette) {
+    paint_well(painter, rect, pal);
+    let inner = rect.shrink2(vec2(S4, S8));
+    let x_of = |f: f32| inner.left() + inner.width() * (f / 20.0).log10() / 3.0;
+    // -48 to +18 dB
+    let y_of = |db: f32| inner.top() + inner.height() * ((18.0 - db) / 66.0).clamp(0.0, 1.0);
+    for f in [100.0, 1000.0, 10_000.0] {
+        painter.vline(x_of(f), inner.y_range(), Stroke::new(1.0, pal.edge));
+    }
+    painter.hline(inner.x_range(), y_of(0.0), Stroke::new(1.0, pal.edge));
+
+    let mix = filter_mix(params.filter_mode.value(), params.slope.value() == Slope::Db12);
+    // The linear model blows up at self-oscillation (k = 4), where the real ladder saturates
+    let k = (params.resonance.value() * RES_TO_K).min(3.9);
+    let (cutoff, hpf, comp) = (params.cutoff.value(), params.hpf.value(), params.bass_comp.value());
+    let n = 160;
+    let pts = (0..=n)
+        .map(|i| {
+            let f = 20.0 * 1000.0_f32.powf(i as f32 / n as f32);
+            pos2(x_of(f), y_of(filter_db(f, cutoff, hpf, k, comp, mix)))
+        })
+        .collect();
+    paint_glow_polyline(painter, pts, pal.filter);
+}
+
+fn paint_adsr_scope(painter: &Painter, rect: Rect, [a_ms, d_ms, s, r_ms]: [f32; 4], accent: Color32, pal: &Palette) {
+    paint_well(painter, rect, pal);
+    let inner = rect.shrink(S8);
+    let (w, h, y0) = (inner.width(), inner.height(), inner.bottom());
+
+    let time = |ms: f32, max_ms: f32| (ms / max_ms).clamp(0.0, 1.0).powf(0.4);
+    let widths = [0.04 + 0.24 * time(a_ms, 5000.0), 0.06 + 0.26 * time(d_ms, 10_000.0), 0.20, 0.06 + 0.26 * time(r_ms, 10_000.0)];
+    let scale = w / widths.iter().sum::<f32>();
+    let xa = inner.left() + widths[0] * scale;
+    let xd = xa + widths[1] * scale;
+    let xs = xd + widths[2] * scale;
+    let xr = xs + widths[3] * scale;
+
+    let mut pts = Vec::with_capacity(32);
+    let mut curve = |x0: f32, x1: f32, level: &dyn Fn(f32) -> f32| {
+        for i in 0..=10 {
+            let t = i as f32 / 10.0;
+            pts.push(pos2(x0 + (x1 - x0) * t, y0 - level(t).clamp(0.0, 1.0) * h));
+        }
+    };
+    curve(inner.left(), xa, &|t| 1.3 - 1.3 * (1.0 - t * 0.77).powi(2));
+    curve(xa, xd, &|t| s + (1.0 - s) * (-4.6 * t).exp());
+    curve(xs, xr, &|t| s * (-4.6 * t).exp());
+
+    let mut mesh = Mesh::default();
+    for seg in pts.windows(2) {
+        let v = [
+            push_vtx(&mut mesh, seg[0], with_alpha(accent, 44)),
+            push_vtx(&mut mesh, seg[1], with_alpha(accent, 44)),
+            push_vtx(&mut mesh, pos2(seg[1].x, y0), with_alpha(accent, 4)),
+            push_vtx(&mut mesh, pos2(seg[0].x, y0), with_alpha(accent, 4)),
+        ];
+        mesh.add_triangle(v[0], v[1], v[2]);
+        mesh.add_triangle(v[0], v[2], v[3]);
+    }
+    painter.add(Shape::mesh(mesh));
+    paint_glow_polyline(painter, pts, accent);
+}
+
+fn paint_lfo_scope(painter: &Painter, rect: Rect, shape: LfoShape, pal: &Palette) {
+    paint_well(painter, rect, pal);
+    let inner = rect.shrink(S8);
+    painter.hline(inner.x_range(), inner.center().y, Stroke::new(1.0, pal.edge));
+    let steps = 64;
+    let pts = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let y = match shape {
+                LfoShape::Sine => (2.0 * PI * t).sin(),
+                LfoShape::Triangle => 1.0 - 4.0 * (t - 0.5).abs(),
+                LfoShape::Saw => 1.0 - 2.0 * t,
+                LfoShape::Square => if t < 0.5 { 1.0 } else { -1.0 },
+            };
+            pos2(inner.left() + t * inner.width(), inner.center().y - y * inner.height() * 0.5)
+        })
+        .collect();
+    paint_glow_polyline(painter, pts, pal.util);
+}
+
+#[cfg(test)]
+#[path = "editor_snapshot.rs"]
+mod snapshot;
 
 #[cfg(test)]
 mod tests {
@@ -2598,10 +1427,73 @@ mod tests {
         );
         for (id, field) in ids {
             assert!(!field.is_empty(), "{id}: no field name after the id attribute");
+            // Controls take the parameter by reference; reading its value alone doesn't count
             assert!(
-                editor.contains(&format!("params.{field}")),
+                [',', ']'].iter().any(|end| {
+                    editor.contains(&format!("&p.{field}{end}")) || editor.contains(&format!("&self.params.{field}{end}"))
+                }),
                 "{id}: `{field}` is declared but never drawn"
             );
+        }
+    }
+
+    #[test]
+    fn arrow_steps_never_leave_the_range() {
+        let p = VaPirusParams::default();
+        for steps in [1000, -1000] {
+            let end = if steps > 0 { 1.0 } else { 0.0 };
+            assert_eq!(nudged(&p.drive, steps, false), end);
+            assert_eq!(nudged(&p.cutoff, steps, false), end);
+            assert_eq!(nudged(&p.osc2_semi, steps, false), end);
+        }
+        assert!(nudged(&p.drive, 1, false) > p.drive.unmodulated_normalized_value());
+    }
+
+    #[test]
+    fn long_values_shrink_to_seven_characters() {
+        assert_eq!(compact_val("5.0 kHz"), "5.0 kHz");
+        assert_eq!(compact_val("400.0 ms"), "400.0ms");
+        assert_eq!(compact_val("-100.00 ct"), "-100ct");
+        assert_eq!(compact_val("10000.0 ms"), "10000ms");
+    }
+
+    #[test]
+    fn filter_curve_follows_mode_and_cutoff() {
+        let db = |mode, two_pole, f| filter_db(f, 1000.0, 1e-3, 0.0, 0.5, filter_mix(mode, two_pole));
+        // Four real poles: -12 dB at cutoff, then 24 dB per octave
+        assert!((db(FilterMode::LowPass, false, 1000.0) + 12.04).abs() < 0.1);
+        assert!((db(FilterMode::LowPass, false, 16_000.0) + 96.4).abs() < 0.5);
+        assert!(db(FilterMode::HighPass, false, 50.0) < -80.0);
+        assert!(db(FilterMode::BandPass, false, 1000.0).abs() < 0.1);
+        assert!(db(FilterMode::Notch, false, 1000.0) < -60.0);
+    }
+
+    /// Body text needs 4.5:1 (WCAG) on every surface it is drawn on.
+    #[test]
+    fn text_contrast_holds_in_both_moods() {
+        let lum = |c: Color32| {
+            let lin = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        for (mood, name) in Mood::ALL {
+            let p = palette(mood);
+            for (what, fg, bg) in [
+                ("title on hero", p.text_1, p.hero_card),
+                ("label on hero", p.text_2, p.hero_card),
+                ("dim on hero", p.text_dim, p.hero_card),
+                ("dim on card", p.text_dim, p.card),
+                ("dim on well", p.text_dim, p.well),
+                ("label on button", p.text_2, p.button),
+                ("label on menu", p.text_2, p.menu),
+                ("clip lamp", p.shade, p.clip),
+            ] {
+                let (a, b) = (lum(fg) + 0.05, lum(bg) + 0.05);
+                let ratio = a.max(b) / a.min(b);
+                assert!(ratio >= 4.5, "{name}: {what} is {ratio:.2}:1");
+            }
         }
     }
 }

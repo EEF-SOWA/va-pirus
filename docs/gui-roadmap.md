@@ -1,6 +1,6 @@
 # VA Pirus GUI roadmap (M4)
 
-Status 2026-12-18: G1-G3 are built in `src/editor.rs` (GUI v3: Neon Dawn and Sunrise moods, 1040x752 panel). The synth has 56 params: the 47 from 2026-11-24 plus the FX row (DELAY: Time, Mode, Mix, Feedback, Tone; REVERB: Mix, Decay, Tone, Pre-Delay). Chorus and Gain sit in the top bar next to the factory preset dropdown. The layout test walks the `#[id]` declarations in `lib.rs` and requires each field to be drawn, so a control can't be dropped from a section. G4 and G5 are not done.
+Status 2026-12-27: G1-G3 are built in `src/editor.rs` (GUI v4, 1120x760 panel, Dawn and Sunrise moods). Detune and Cutoff are the hero knobs; Osc and Filter keep their own hue, and LFO, Play, Delay and Reverb share one quiet hue. All 56 params are on the panel. Knobs and sliders also take arrow keys once focused with Tab. `src/editor_snapshot.rs` runs the editor offscreen: its tests check text size, clipping, overlap and hit size (32 px minimum) for every preset, and `render_ui` writes PNGs. G4 and G5 are not done, and v4 has not been opened in a host yet.
 
 ## Constraints
 - Stack: `nice_plug_egui` 0.6 (egui 0.37, egui-baseview 0.9) on nice-plug 0.4.2. No new GUI crate.
@@ -28,26 +28,24 @@ Take structure and ideas from these, not their look: no copied artwork, colors, 
 
 Implementation references: nih-plug `plugins/examples/gain_gui_egui` (editor state, `ResizableWindow`), multi-fx-rack `knob()`, and the egui demo's `Painter` examples for curves.
 
-## Layout (all 56 params, GUI v3)
+## Layout (all 56 params, GUI v4)
 ```
-+-- TOP BAR: Preset [v]   Chorus [Off|I|II|I+II]   Gain (meter) ------------------------------+
-+-- OSC ------------------------------------------+-- FILTER ------------------------------+
-| Osc1 [SS|Saw|Pls] Lvl  Detune Mix Spread         | Cutoff(big) Reso  Bass Comp            |
-|                                                  | [LP|BP|HP|NT] [24|12]                  |
-| Osc2 [Free|Sync] [Saw|Pls|SS] Lvl Semi Fine FM PW Sub Noise Drift | HPF  Drive  Key  Env  Vel>Cut          |
-| Add: Drift                                       |                                        |
-+-- FILTER ENV ----+-- AMP ENV --------+-- LFO ----------------------+-- PLAY ------------+
-| A  D  S  R (sl.) | A  D  S  R (sl.)  | [Sin|Tri|Saw|Sq] [sync]     | [Poly|Mono] Glide  |
-| (curve)          | (curve)           | Rate Pitch Cut PWM Amp      | Bend Wheel Amp Vel |
-|                  |                   | (shape preview)             |                    |
-+------------------+-------------------+-----------------------------+--------------------+
-+-- DELAY ------------------------------------------------+-- REVERB -------------------------+
-| TIME [1/16|1/8|1/8D|1/4|1/4D|1/2|1/2D]  Mix Feedback Tone | Mix  Decay  Tone  Pre-Delay     |
-| MODE [Stereo|Ping-Pong]                                  |                                 |
-+----------------------------------------------------------+---------------------------------+
-+-- HELP BAR: hover tip / flow map  OSC > FILTER > AMP > CHORUS > DELAY > REVERB > OUT --------+
++-- TOP BAR: Preset [v]  Mood   Chorus [Off|I|II|I+II]   Output  Meter  Peak/CLIP -------------+
++-- OSCILLATORS (hero) ------------------------------+-- FILTER (hero) ----------------------+
+| Osc 1 [SS|Saw|Pls]   DETUNE  Mix  Spread  Level     | CUTOFF        (response curve)        |
+| (sun-ray scope)                                     |               Reso | Env  Key  Vel>Cut|
+| Osc 2 [SS|Saw|Pls]   Semi Fine FM PW Level |        | [LP|BP|HP|NT]      | Drive LowCut Bass|
+|       [Free|Sync]                Sub Noise Drift    | [24|12]                               |
++-- FILTER ENV ----+-- AMP ENV --------+-- LFO --------------------+-- PLAY ------------------+
+| (curve)          | (curve)           | [Sine|Tri|Saw|Sqr] (shape)| [Poly|Mono Legato]       |
+| A  D  S  R (sl.) | A  D  S  R (sl.)  | [Free|1/1 ... 1/16]       | Glide       Amp Vel      |
+|                  |                   | Rate Pitch Cutoff PWM Gate| Bend Range  Mod Vibrato  |
++-- DELAY -----------------------------+-------------+-- REVERB ---+--------------------------+
+| Time [1/16 ... 1/2D]   Mix  Feedback  Tone          | Mix  Decay  Tone  Pre-Delay           |
+| Mode [Stereo|Ping-Pong]                             |                                       |
++-- HELP BAR: hover tip / flow map  OSC > FILTER > AMP > CHORUS > DELAY > REVERB > OUT -------+
 ```
-Section counts: TOP 2, OSC 15, FILTER 10, FILTER ENV 4, AMP ENV 4, LFO 7, PLAY 5, DELAY 5, REVERB 4 = 56. Panel 1040x752 at 100%.
+Section counts: TOP 2, OSC 15, FILTER 10, FILTER ENV 4, AMP ENV 4, LFO 7, PLAY 5, DELAY 5, REVERB 4 = 56. Panel 1120x760 at 100%.
 
 ## Milestones
 

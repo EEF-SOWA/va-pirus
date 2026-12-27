@@ -40,6 +40,22 @@ fn latency_samples(sr: f32) -> u32 {
     (1.0 + 0.5 / os as f32 + decimator).round() as u32
 }
 
+/// Ladder feedback at full Resonance; the ladder self-oscillates just past 4.
+const RES_TO_K: f32 = 4.2;
+
+/// Band-pass and high-pass come from the same ladder by mixing its taps; the notch has one shape.
+fn filter_mix(mode: FilterMode, two_pole: bool) -> &'static [f32; 5] {
+    match (mode, two_pole) {
+        (FilterMode::LowPass, false) => &MIX_LP4,
+        (FilterMode::LowPass, true) => &MIX_LP2,
+        (FilterMode::BandPass, false) => &MIX_BP4,
+        (FilterMode::BandPass, true) => &MIX_BP2,
+        (FilterMode::HighPass, false) => &MIX_HP4,
+        (FilterMode::HighPass, true) => &MIX_HP2,
+        (FilterMode::Notch, _) => &MIX_NOTCH,
+    }
+}
+
 /// Pitch and cutoff are recomputed every this many samples.
 const CONTROL_RATE: usize = 4;
 
@@ -605,11 +621,11 @@ impl Plugin for VaPirus {
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
         // Old sets saved a smaller size; ignore undersized persisted state so the panel never opens clipped.
         let size = self.editor_state.logical_size();
-        let state = if size.width < editor::PANEL_W as f32 || size.height < editor::PANEL_H as f32 {
-            EguiEditorState::from_size(LogicalSize::new(editor::PANEL_W as f32, editor::PANEL_H as f32), 1.0)
-        } else {
-            self.editor_state.clone()
-        };
+        if size.width < editor::PANEL_W as f32 || size.height < editor::PANEL_H as f32 {
+            self.editor_state =
+                EguiEditorState::from_size(LogicalSize::new(editor::PANEL_W as f32, editor::PANEL_H as f32), 1.0);
+        }
+        let state = self.editor_state.clone();
         editor::create(self.params.clone(), state, self.peak.clone(), self.repaint.clone())
     }
 
@@ -794,7 +810,7 @@ impl VaPirus {
         // Ladder feedback amount: used per voice for the input gain, and by the bank
         let mut k = [0.0; MAX_BLOCK_SIZE];
         for (k, &r) in k.iter_mut().zip(&res).take(len) {
-            *k = r * 4.2;
+            *k = r * RES_TO_K;
         }
 
         // Shared LFO. Synced, it re-locks to the bar every block while the transport plays.
@@ -889,16 +905,7 @@ impl VaPirus {
             [osc2_level, sub_level, noise_level].map(|r| r[..len].iter().any(|&x| x != 0.0));
 
         let two_pole = p.slope.value() == Slope::Db12;
-        // Band-pass and high-pass come from the same ladder by mixing its taps; the notch has one shape
-        let mix = match (p.filter_mode.value(), two_pole) {
-            (FilterMode::LowPass, false) => &MIX_LP4,
-            (FilterMode::LowPass, true) => &MIX_LP2,
-            (FilterMode::BandPass, false) => &MIX_BP4,
-            (FilterMode::BandPass, true) => &MIX_BP2,
-            (FilterMode::HighPass, false) => &MIX_HP4,
-            (FilterMode::HighPass, true) => &MIX_HP2,
-            (FilterMode::Notch, _) => &MIX_NOTCH,
-        };
+        let mix = filter_mix(p.filter_mode.value(), two_pole);
         let key_track = p.key_track.value();
         let env_amount = p.filter_env_amount.value();
         let vel_cutoff = p.vel_cutoff.value();

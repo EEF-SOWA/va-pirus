@@ -1,28 +1,129 @@
 # VA Pirus
 
-Polyphonic virtual analog synth for trance/euphoric leads, pads and plucks. nice-plug 0.4.2 (VST3 + CLAP), with nice-plug-egui 0.6 for the editor.
+VA Pirus is a 16-voice virtual analog synthesizer from EON Audio for trance
+leads, plucks, pads and basses. It pairs a 7-saw supersaw with a saturating
+4-pole ladder filter, and adds chorus, tempo-synced delay and reverb. It is
+written in Rust and ships as VST3 and CLAP.
 
-Voice: supersaw (7 saws) / saw / pulse + osc2 (sync, FM) + sub + noise -> 6 dB HPF -> 4-pole TPT ladder (LP/BP/HP/notch, 12/24 dB, saturating stages, one Newton step) -> amp ADSR, stereo per voice, everything at 4x below 60 kHz and 2x above, decimated once on the bus. The voice path reports 3 samples of latency to the host. After the bus: Juno chorus, a tempo-synced ping-pong/stereo delay (1/16 to 1/2D) and an 8-line Hadamard FDN reverb (pre-delay, RT60 decay, damping); the LFO trance gate sits before them, and both FX default to Mix 0 so dry patches stay unchanged.
+![VA Pirus panel](docs/va-pirus-ui.png)
 
-```bash
-cargo test --release --lib -- --nocapture   # DSP tests + 16-voice CPU figure
+*Rendered offscreen by the plugin's own UI code, with the Hyper Lead preset and
+sample meter levels.*
+
+## Formats and requirements
+
+- VST3 and CLAP instrument, stereo output. There is no AU, AAX or standalone build.
+- macOS, universal (`arm64` and `x86_64`). The code also compiles and passes its
+  tests on Linux x86_64, but no Linux or Windows build has been tried in a host.
+- Rendering is tested at 44.1, 48, 96 and 192 kHz.
+- No binaries are published yet. Build from source as described below.
+
+## Signal flow
+
+```text
+Osc 1 + Osc 2 + sub + noise → low cut → ladder filter → amp envelope   (per voice, stereo)
+  → voice sum → decimation → LFO gate → chorus → delay → reverb → output
+```
+
+- **Oscillators**: supersaw (7 saws), saw and pulse, using 4-point B-spline
+  BLEPs. Osc 2 adds hard sync, FM from Osc 1, or a second supersaw. A unit test
+  keeps aliases below 20 kHz under −75 dB for fundamentals up to 5 kHz.
+- **Filter**: 6 dB/oct low cut, then a 4-pole TPT ladder that saturates in every
+  stage and is refined by one Newton step. Low-pass, band-pass, high-pass and
+  notch come from mixing the ladder's taps.
+- **Oversampling**: voices run at 4x at 44.1/48 kHz and at 2x at higher rates.
+- **Latency**: 3 samples, reported to the host.
+- **Effects**: BBD-style chorus, a tempo-locked stereo or ping-pong delay, and an
+  8-line Hadamard feedback-delay-network reverb. Delay and reverb are skipped
+  while their Mix is 0 and their tail is silent.
+- **Audio thread**: no allocation, locks or I/O in `process()`. Debug builds
+  check allocations with nice-plug's `assert_process_allocs`.
+
+## Controls
+
+All 56 parameters are on one panel and can be automated.
+
+| Module | Controls | What it does |
+|---|---|---|
+| Top bar | Preset, mood, Chorus, Output, peak meter | Loads one of 30 factory presets, switches panel colours, sets chorus and level. **CLIP** stays lit after an over until you click it |
+| Oscillators | Wave, Detune, Mix, Spread, Level | Osc 1 and the shape of the 7-saw stack. The sun-ray display follows Detune, Spread and Mix |
+| Osc 2 and mixer | Wave, Sync, Semi, Fine, FM, PW, Level, Sub, Noise, Drift | Second oscillator (off at Level 0), sub, noise and analog-style drift |
+| Filter | Cutoff, Resonance, Mode, Slope, Env Depth, Key Follow, Vel > Cut, Drive, Low Cut, Bass Keep | Ladder filter. The curve shows its linear response at the current settings |
+| Filter Env / Amp Env | Attack, Decay, Sustain, Release | One envelope sweeps Cutoff, the other shapes volume |
+| LFO | Shape, Sync, Rate, Pitch, Cutoff, PWM, Gate | Free-running or locked to the host bar. Square at 1/16 with Gate at 100% is a trance gate |
+| Play | Poly / Mono Legato, Glide, Amp Vel, Bend Range, Mod Vibrato | Voicing and performance response |
+| Delay | Time (1/16 to 1/2D), Mode, Mix, Feedback, Tone | Tempo-synced echoes. Off at Mix 0 |
+| Reverb | Mix, Decay, Tone, Pre-Delay | Algorithmic tail, 0.2 to 12 s. Off at Mix 0 |
+
+Drag a control vertically, hold Shift for fine steps, and double-click to reset.
+Tab moves between controls and the arrow keys change the focused one. The help
+bar explains the control under the pointer. Sustain pedal (CC 64), pitch bend
+and mod wheel are supported.
+
+## Build and test
+
+You need a stable Rust toolchain. Linux also needs the X11 and OpenGL development
+libraries.
+
+```sh
+cargo test
 cargo clippy --all-targets -- -D warnings
-cargo xtask bundle-universal va_pirus --release
-# rm first: cp -R into an existing bundle nests it and hosts silently skip it
-rm -rf ~/Library/Audio/Plug-Ins/VST3/"VA Pirus.vst3" && cp -R "target/bundled/VA Pirus.vst3" ~/Library/Audio/Plug-Ins/VST3/
+cargo xtask bundle-universal va_pirus --release   # macOS, arm64 + x86_64
+cargo xtask bundle va_pirus --release             # current architecture only
+```
+
+Bundles are written to `target/bundled`. To install the VST3 on macOS, remove the
+old copy first. `cp -R` into an existing bundle nests the new one inside it, and
+hosts then skip it without an error.
+
+```sh
+rm -rf ~/Library/Audio/Plug-Ins/VST3/"VA Pirus.vst3"
+cp -R "target/bundled/VA Pirus.vst3" ~/Library/Audio/Plug-Ins/VST3/
+```
+
+Format checks:
+
+```sh
 pluginval --strictness-level 10 --validate "target/bundled/VA Pirus.vst3"
 clap-validator validate --only-failed "target/bundled/VA Pirus.clap"
 ```
 
-pluginval (strictness 10): SUCCESS. clap-validator: 36 passed, 0 failed, 8 skipped.
+Optional renders:
 
-## Status
-- M1-M3 DSP written and unit-tested: oscillators, ladder, envelopes, LFO, poly/mono-legato, glide, drift. Generic slider UI.
-- M0 done (2026-11-17, Live 12.4.7 VST3): loads, plays, editor opens, duplicated track restores all 47 params.
-- M3.5 done: sustain pedal (CC64), pitch bend (range param), mod wheel to vibrato, 3 ms fade on voice steal (20 slots for 16 voices). A 20-note cluster at -15 dB gain peaked at -1.5 dBFS in Live (default is now -18 dB to cover Bass Comp).
-- LFO sync locks to the host bar while playing (checked by recording a 1/16 square gate in Live: open/closed windows alternate at -20/-150 dB from the downbeat). LFO > Amp is the trance gate.
-- Osc2 can be a second supersaw (shares detune/mix/spread). Bass Comp (default 50%) adds back the bass the ladder loses at high resonance. 16 voices of dual supersaw: ~14% of one core on an M1 Pro, at 4x with the saturating ladder and its Newton step (`cargo test --release --lib bench:: -- --nocapture`).
-- Oscillators use a 4-point B-spline BLEP at the oversampled rate: aliases stay under -75 dB below 20 kHz up to a 5 kHz fundamental (test `blep4_oscillators_keep_aliases_under_75_db`). The ladders of all voices run interleaved per sample, since one ladder alone is bound by its feedback latency.
-- Known: typing a value into Live's Hz param box (e.g. `1234`) is rejected; dragging and automation work.
-- M5 done: 5 patches in `docs/patches.md`. Factory presets: 30 in the Trance category (leads, plucks, pads, basses, acid) plus Init/Default, loaded from the Preset dropdown in the editor's top bar. `cargo test --release --lib render_factory -- --ignored` renders every preset to `target/ab/presets`, and `python3 tools/towav.py target/ab/presets` turns them into WAVs with levels. Next: M4 editor, see `docs/gui-roadmap.md`.
-- FX done (2026-12-18): DELAY + REVERB cards in a third row (panel 1040x752, 56 params). Delay: tempo-locked 1/16..1/2D, ping-pong or stereo, feedback to 90%, tone lowpass in the loop. Reverb: pre-delay, 4 allpass diffusers, 8 damped delay lines mixed by a Hadamard matrix, Decay = RT60 0.2-12 s, Tone damping. 18 non-M5 lead/pluck/pad presets use them; the five M5 patches stay dry. 60 tests pass, clippy clean, universal bundle: pluginval 10 SUCCESS, clap-validator 36 passed / 0 failed / 8 skipped. Offline renders in `target/ab/presets`; not heard yet, FX row not yet seen on screen.
+```sh
+# Panel images, no window or GPU needed
+cargo test --lib render_ui -- --ignored && python3 tools/topng.py target/ui
+# Every factory preset as a WAV (needs NumPy)
+cargo test --release --lib render_factory -- --ignored && python3 tools/towav.py target/ab/presets
+```
+
+`docs/va-pirus-ui.png` is a copy of `target/ui/panel-2x.png`.
+
+## Validation
+
+| Gate | Result | Revision |
+|---|---|---|
+| `cargo test` (DSP, `process()` integration, UI layout) | 69 passed, 0 failed, 2 ignored (the optional renders) | Current, macOS arm64 & Linux x86_64 |
+| `cargo clippy --all-targets -- -D warnings` | No warnings | Current, macOS arm64 & Linux x86_64 |
+| `pluginval` strictness 10, VST3 | Passed | Current, macOS arm64 |
+| `clap-validator` | 36 passed, 0 failed, 8 skipped | Current, macOS arm64 |
+| Ableton Live 12.4 (VST3) | Loads, plays, restores state | 2026-11-17, before the effects and the panel redesign |
+
+The current revision has not yet been opened in a DAW or listening-tested.
+
+## Known limitations
+
+- The window has one fixed size, 1120 × 760.
+- There is no user preset browser. Save your own patches with the host.
+- Builds are not signed or notarized.
+- Ableton Live is the only host tried so far.
+
+## License
+
+`Cargo.toml` declares the ISC license. A `LICENSE` file has not been added to the
+repository yet.
+
+The bundled Inter, JetBrains Mono and Space Grotesk fonts are used under the SIL
+Open Font License 1.1. Their license texts are in `assets/fonts`.
+
+VST is a trademark of Steinberg Media Technologies GmbH.
