@@ -1,5 +1,7 @@
 # VA Pirus
 
+**English** | [한국어](README.ko.md)
+
 VA Pirus is a 16-voice virtual analog synthesizer from EON Audio for trance
 leads, plucks, pads and basses. It pairs a 7-saw supersaw with a saturating
 4-pole ladder filter, and adds chorus, tempo-synced delay and reverb. It is
