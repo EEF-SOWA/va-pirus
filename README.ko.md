@@ -104,7 +104,7 @@ cargo test --release --lib render_factory -- --ignored && python3 tools/towav.py
 
 ## 라이선스
 
-`Cargo.toml`에 따라 ISC 라이선스가 적용됩니다. 저장소에 별도의 `LICENSE` 파일은 아직 추가되지 않았습니다.
+VA Pirus는 ISC 라이선스를 따릅니다([LICENSE](LICENSE) 참고, `Cargo.toml`에도 명시).
 
 포함된 Inter, JetBrains Mono, Space Grotesk 폰트는 SIL Open Font License 1.1을 따르며, 라이선스 전문은 `assets/fonts`에 있습니다.
 

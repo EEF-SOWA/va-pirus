@@ -122,8 +122,8 @@ The current revision has not yet been opened in a DAW or listening-tested.
 
 ## License
 
-`Cargo.toml` declares the ISC license. A `LICENSE` file has not been added to the
-repository yet.
+VA Pirus is licensed under the ISC License; see [LICENSE](LICENSE) (also
+declared in `Cargo.toml`).
 
 The bundled Inter, JetBrains Mono and Space Grotesk fonts are used under the SIL
 Open Font License 1.1. Their license texts are in `assets/fonts`.
