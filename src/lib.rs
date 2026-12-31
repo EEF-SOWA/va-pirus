@@ -650,6 +650,8 @@ impl Plugin for VaPirus {
         self.bend = 0.0;
         self.mod_wheel = 0.0;
         self.next_internal_voice_id = 0;
+        self.last_pitch = 60.0;
+        self.held = [0; 16];
         self.held_len = 0;
         self.lfo_phase = 0.0;
         self.lfo_gate = 1.0;
@@ -658,6 +660,13 @@ impl Plugin for VaPirus {
         self.delay.clear();
         self.reverb.clear();
         self.ramp_prev = [f32::NAN; 9];
+        self.params.ss_detune.smoothed.reset(self.params.ss_detune.value());
+        self.params.ss_mix.smoothed.reset(self.params.ss_mix.value());
+        self.params.ss_spread.smoothed.reset(self.params.ss_spread.value());
+        self.params.hpf.smoothed.reset(self.params.hpf.value());
+        self.params.cutoff.smoothed.reset(self.params.cutoff.value());
+        self.params.resonance.smoothed.reset(self.params.resonance.value());
+        self.params.gain.smoothed.reset(self.params.gain.value());
         self.peak[0].store(0, Ordering::Relaxed);
         self.peak[1].store(0, Ordering::Relaxed);
     }
@@ -2388,6 +2397,43 @@ mod sync_fm {
             "hard sync did not change the output"
         );
         assert!(different(&free, &fm), "FM did not change the output");
+    }
+
+    #[test]
+    fn reset_matches_fresh_instance_with_glide() {
+        let make = || {
+            let mut s = VaPirus {
+                params: Arc::new(VaPirusParams {
+                    glide: ms_param("Glide", 250.0, 2000.0),
+                    ..Default::default()
+                }),
+                sample_rate: 48_000.0,
+                ..Default::default()
+            };
+            s.reset();
+            s
+        };
+        let render_note = |s: &mut VaPirus, note: u8| {
+            let n = MAX_BLOCK_SIZE * 8;
+            let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+            s.note_on(None, 0, note, 0.9);
+            for start in (0..n).step_by(MAX_BLOCK_SIZE) {
+                let mut out = [&mut l[..], &mut r[..]];
+                s.render(&mut out, start, start + MAX_BLOCK_SIZE, 120.0, None);
+            }
+            (l, r)
+        };
+
+        let mut reused = make();
+        let _ = render_note(&mut reused, 72);
+        reused.reset();
+        let (reused_l, reused_r) = render_note(&mut reused, 48);
+
+        let mut fresh = make();
+        let (fresh_l, fresh_r) = render_note(&mut fresh, 48);
+
+        assert_eq!(reused_l, fresh_l, "left channel differed after reset()");
+        assert_eq!(reused_r, fresh_r, "right channel differed after reset()");
     }
 
 }
