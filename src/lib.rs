@@ -1405,7 +1405,7 @@ impl VaPirus {
 }
 
 impl ClapPlugin for VaPirus {
-    const CLAP_ID: &'static str = "dev.va-pirus.synth";
+    const CLAP_ID: &'static str = "audio.eon.va-pirus";
     const CLAP_DESCRIPTION: Option<&'static str> = Some("Virtual analog synth for trance leads");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
